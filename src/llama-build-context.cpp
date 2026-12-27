@@ -11,7 +11,11 @@
 
 #include <unordered_set>
 #include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
 #include <functional>
+#include <mutex>
 
 ggml_tensor * llm_build_context::build_conv_window(ggml_cgraph * gf, ggml_tensor * past, ggml_tensor * x,
         int il, int channel_offset) {
@@ -1174,6 +1178,233 @@ ggml_tensor * llm_build_context::llm_build_mm(const llama_model & model, ggml_co
     return res;
 }
 
+// Stockfish 2-stage 1-bit sign-screen LM head tagging (CPU-only compute hook in ggml.c).
+// Controlled via `--sf1bit-lmhead off|mtp|both|Km:Kt` (CLI sets env LLAMA_MODCHIP_SF1BIT) or
+// MODCHIP_SF1BIT_MTP / MODCHIP_SF1BIT_TGT. Tagged through ggml_tensor::op_params[4..15];
+// the CPU MUL_MAT path checks the magic and runs the 1-bit sign-screen fast path.
+// Non-CPU backends ignore op_params and compute the op normally, so CUDA/hybrid keeps working.
+static void llm_apply_sf1bit_lmhead(struct llama_context & lctx, struct ggml_tensor * res, const struct ggml_tensor * w) {
+    if (res == nullptr || w == nullptr) {
+        return;
+    }
+    if (res->op != GGML_OP_MUL_MAT || res->src[2] != nullptr || res->src[3] != nullptr) {
+        return;
+    }
+    if (w->extra != nullptr) {
+        return;
+    }
+    if (!lctx.lora_adapters.empty()) {
+        return;
+    }
+    if (w->ne[1] < 65536) {
+        return;
+    }
+    if (res->src[1] == nullptr || res->src[1]->ne[1] > 16) {
+        return;
+    }
+    const bool is_output = (w == lctx.model.output) ||
+        std::strcmp(w->name, "output.weight") == 0 ||
+        std::strstr(w->name, "shared_head.head") != nullptr;
+    if (!is_output) {
+        return;
+    }
+
+    int mtp_k = 0;
+    int tgt_k = 0;
+    if (const char * mode = std::getenv("LLAMA_MODCHIP_SF1BIT"); mode && mode[0]) {
+        if (std::strcmp(mode, "mtp") == 0) {
+            mtp_k = 128;
+            tgt_k = 0;
+        } else if (std::strcmp(mode, "both") == 0 || std::strcmp(mode, "on") == 0 || std::strcmp(mode, "1") == 0) {
+            mtp_k = 128;
+            tgt_k = 256;
+        } else if (std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0) {
+            mtp_k = 0;
+            tgt_k = 0;
+        } else {
+            int km = 0, kt = 0;
+            if (std::sscanf(mode, "%d:%d", &km, &kt) == 2) {
+                mtp_k = km > 0 ? km : 0;
+                tgt_k = kt > 0 ? kt : 0;
+            } else if (std::sscanf(mode, "%d", &km) == 1 && km > 0) {
+                mtp_k = km;
+                tgt_k = 0;
+            }
+        }
+    }
+    if (const char * em = std::getenv("MODCHIP_SF1BIT_MTP"); em && em[0]) {
+        mtp_k = std::max(0, std::atoi(em));
+    }
+    if (const char * et = std::getenv("MODCHIP_SF1BIT_TGT"); et && et[0]) {
+        tgt_k = std::max(0, std::atoi(et));
+    }
+
+    // draft/MTP companion context is the one linked back to its target context
+    const bool is_draft_head = (lctx.mtp_target_ctx != nullptr);
+    const int k_top = is_draft_head ? mtp_k : tgt_k;
+    if (k_top <= 0) {
+        return;
+    }
+
+    // Force-pin EOG/EOS/control/special tokens into Stage-2 exact scoring via value-encoded
+    // op_params[4..13] (zero ABI break, O(1) cached per vocab).
+    struct sf1bit_pin_spec_t {
+        const llama_vocab * vocab   = nullptr;
+        int32_t             n_vocab = 0;
+        int32_t             eos     = LLAMA_TOKEN_NULL;
+        int32_t             eot     = LLAMA_TOKEN_NULL;
+        int32_t             eom     = LLAMA_TOKEN_NULL;
+        int32_t             bos     = LLAMA_TOKEN_NULL;
+        int32_t             op[10]  = { -1, -1, -1, -1, -1, -1, -1, -1, 0, 0 };
+    };
+    static std::mutex        sf1bit_pin_mtx;
+    static sf1bit_pin_spec_t sf1bit_pin_cache[4];
+    static int               sf1bit_pin_next = 0;
+
+    const llama_vocab & vocab = lctx.model.vocab;
+    const int32_t w_vocab = (int32_t) std::min<int64_t>(w->ne[1], INT32_MAX);
+    const bool has_vocab  = (vocab.get_type() != LLAMA_VOCAB_TYPE_NONE && vocab.n_tokens() > 0);
+    const int32_t n_vocab = has_vocab ? std::min<int32_t>((int32_t) vocab.n_tokens(), w_vocab) : w_vocab;
+    const int32_t tok_eos = has_vocab ? vocab.token_eos() : LLAMA_TOKEN_NULL;
+    const int32_t tok_eot = has_vocab ? vocab.token_eot() : LLAMA_TOKEN_NULL;
+    const int32_t tok_eom = has_vocab ? vocab.token_eom() : LLAMA_TOKEN_NULL;
+    const int32_t tok_bos = has_vocab ? vocab.token_bos() : LLAMA_TOKEN_NULL;
+
+    int32_t pin_op[10] = { -1, -1, -1, -1, -1, -1, -1, -1, 0, 0 };
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(sf1bit_pin_mtx);
+        for (const auto & e : sf1bit_pin_cache) {
+            if (e.vocab == &vocab && e.n_vocab == n_vocab &&
+                e.eos == tok_eos && e.eot == tok_eot && e.eom == tok_eom && e.bos == tok_bos) {
+                std::memcpy(pin_op, e.op, sizeof(pin_op));
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        int32_t lo_cnt  = std::min<int32_t>(has_vocab ? 64 : 256, n_vocab);
+        int32_t rng_beg = 0;
+        int32_t rng_len = 0;
+        int32_t n_ids   = 0;
+
+        if (has_vocab) {
+            std::vector<int32_t> eog_ids;
+            auto push_unique = [](std::vector<int32_t> & v, int32_t id, int32_t lim) {
+                if (id >= 0 && id < lim && std::find(v.begin(), v.end(), id) == v.end()) {
+                    v.push_back(id);
+                }
+            };
+            push_unique(eog_ids, tok_eos, n_vocab);
+            push_unique(eog_ids, tok_eot, n_vocab);
+            push_unique(eog_ids, tok_eom, n_vocab);
+
+            std::vector<int32_t> hi_special;
+            for (int32_t id = 0; id < n_vocab; ++id) {
+                const bool is_eog = vocab.is_eog(id);
+                if (is_eog) {
+                    push_unique(eog_ids, id, n_vocab);
+                }
+                const bool is_spec = is_eog ||
+                    ((vocab.is_control(id) || vocab.is_user_defined(id)) && !vocab.is_unused(id));
+                if (!is_spec) {
+                    continue;
+                }
+                if (id < 256) {
+                    if (id + 1 > lo_cnt) {
+                        lo_cnt = id + 1;
+                    }
+                } else {
+                    hi_special.push_back(id);
+                }
+            }
+
+            if (!hi_special.empty()) {
+                int32_t anchor = -1;
+                for (int32_t id : eog_ids) {
+                    if (id >= lo_cnt) {
+                        anchor = id;
+                        break;
+                    }
+                }
+                size_t best_i = 0;
+                size_t best_cnt = 0;
+                bool   best_has_anchor = false;
+                size_t j = 0;
+                for (size_t i = 0; i < hi_special.size(); ++i) {
+                    while (j < hi_special.size() && hi_special[j] - hi_special[i] < 256) {
+                        ++j;
+                    }
+                    const size_t cnt = j - i;
+                    const bool has_anchor = (anchor >= 0 && hi_special[i] <= anchor && hi_special[j - 1] >= anchor);
+                    if ((has_anchor && !best_has_anchor) ||
+                        (has_anchor == best_has_anchor && cnt > best_cnt)) {
+                        best_has_anchor = has_anchor;
+                        best_cnt = cnt;
+                        best_i = i;
+                    }
+                }
+                if (best_cnt > 0) {
+                    const int32_t win_beg = hi_special[best_i];
+                    const int32_t win_end = hi_special[best_i + best_cnt - 1] + 1;
+                    rng_beg = win_beg;
+                    rng_len = std::min<int32_t>(256, win_end - win_beg);
+                }
+            }
+
+            auto in_ranges = [&](int32_t id) {
+                return id >= 0 && (id < lo_cnt || (rng_len > 0 && id >= rng_beg && id < rng_beg + rng_len));
+            };
+            for (int32_t id : eog_ids) {
+                if (id >= 0 && id < n_vocab && n_ids < 8 && !in_ranges(id)) {
+                    pin_op[n_ids++] = id;
+                }
+            }
+            for (int32_t id : hi_special) {
+                if (n_ids >= 8) {
+                    break;
+                }
+                if (id >= 0 && id < n_vocab && !in_ranges(id)) {
+                    bool dup = false;
+                    for (int32_t k = 0; k < n_ids; ++k) {
+                        if (pin_op[k] == id) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        pin_op[n_ids++] = id;
+                    }
+                }
+            }
+        }
+
+        pin_op[8] = rng_beg;
+        pin_op[9] = (int32_t) ((0x51u << 24) |
+                               (((uint32_t) lo_cnt  & 0x3FFu) << 14) |
+                               (((uint32_t) rng_len & 0x3FFu) << 4)  |
+                               ((uint32_t)  n_ids   & 0xFu));
+
+        std::lock_guard<std::mutex> lk(sf1bit_pin_mtx);
+        sf1bit_pin_spec_t & dst_slot = sf1bit_pin_cache[sf1bit_pin_next];
+        sf1bit_pin_next = (sf1bit_pin_next + 1) & 3;
+        dst_slot.vocab   = &vocab;
+        dst_slot.n_vocab = n_vocab;
+        dst_slot.eos     = tok_eos;
+        dst_slot.eot     = tok_eot;
+        dst_slot.eom     = tok_eom;
+        dst_slot.bos     = tok_bos;
+        std::memcpy(dst_slot.op, pin_op, sizeof(pin_op));
+    }
+
+    for (int k = 0; k < 10; ++k) {
+        res->op_params[4 + k] = pin_op[k];
+    }
+    res->op_params[14] = k_top;
+    res->op_params[15] = (int32_t) 0x5F1B1701;
+}
+
 ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
@@ -1195,6 +1426,7 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    llm_apply_sf1bit_lmhead(lctx, res, w);
     if (prec != GGML_PREC_DEFAULT) {
         ggml_mul_mat_set_prec(res, prec);
     }

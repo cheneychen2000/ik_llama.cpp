@@ -2517,6 +2517,15 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.defer_ple = true;
         return true;
     }
+    if (arg == "--sf1bit-lmhead") {
+        CHECK_ARG
+#ifdef _WIN32
+        _putenv_s("LLAMA_MODCHIP_SF1BIT", argv[i]);
+#else
+        setenv("LLAMA_MODCHIP_SF1BIT", argv[i], 1);
+#endif
+        return true;
+    }
     if (arg == "--ngram-file" || arg == "--ple-file") {
         CHECK_ARG
         params.ngram_file = argv[i];
@@ -3712,6 +3721,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
         options.push_back({ "*",       "-nmm,   --no-mmap",               "do not memory-map model (slower load but may reduce pageouts if not using mlock)" });
     }
     options.push_back({ "*",           "-rtr,   --run-time-repack",      "repack tensors if interleaved variant is available"});
+    options.push_back({ "*",           "       --sf1bit-lmhead MODE",   "1-bit sign-screen LM head on CPU: off|mtp|both|Km:Kt (default: off)"});
     options.push_back({ "*",           "-cmoe,  --cpu-moe",              "keep all MoE weights in CPU memory"});
     options.push_back({ "*",           "-ncmoe, --n-cpu-moe N",          "keep MoE weights of the first N layers in CPU memory"});
     options.push_back({ "*",           "       --moe-cache-mib N",       "Total GPU cache budget in MiB for CPU-resident MoE experts, split across GPUs (default: 0, disabled)"});

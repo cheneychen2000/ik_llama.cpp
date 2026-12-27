@@ -5267,6 +5267,10 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
 #endif
 }
 
+#if !defined(GGML_SF1BIT_DISABLE)
+#include "sf1bit_lmhead.h"
+#endif
+
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
 inline static void ggml_critical_section_end(void) {
@@ -19652,6 +19656,10 @@ static bool ggml_nt_aec_fold(const struct ggml_cgraph * cgraph, int node_n, cons
 
 #endif
 
+#if !defined(GGML_SF1BIT_DISABLE)
+static bool ggml_sf1bit_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+#endif
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -19695,6 +19703,12 @@ static int ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#if !defined(GGML_SF1BIT_DISABLE)
+    if (ggml_sf1bit_try_mul_mat(params, dst)) {
+        return node_n;
+    }
+#endif
 
 #if GGML_USE_IQK_MULMAT
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
