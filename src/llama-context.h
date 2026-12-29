@@ -512,9 +512,6 @@ struct llama_context {
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     size_t  logits_size = 0; // capacity (of floats) for logits
     float * logits      = nullptr;
-    // LLAMA_LOGITS_ALIAS=1: verify rows of the last decode are read straight from the graph result tensor
-    // (host memory) instead of a copy in `logits`; cleared by every llama_output_reserve()
-    float * logits_alias = nullptr;
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
     size_t  output_size = 0; // capacity (of tokens positions) for the output buffers

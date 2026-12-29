@@ -40,9 +40,6 @@
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa.h"
 #endif
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
@@ -5030,51 +5027,6 @@ static void llm_fold_dory_scales(llama_model & model) {
 }
 
 // Mainline GGUFs store the MiniMax-M3 indexer projections as F32, although their values are usually exact in BF16.
-// LLAMA_ROUTER_BF16=1 (experiment, off by default): qwen4exp MoE routers (ffn_gate_inp, F32 in GGUF)
-// whose values are exact in BF16 (low 16 bits zero) are kept as BF16: identical weights, half the bytes read.
-static void llm_qwen4_router_to_bf16(llama_model & model) {
-    std::vector<ggml_tensor *> exact;
-    size_t nbytes = 0;
-    int n_f32 = 0;
-    for (auto & kv : model.tensors_by_name) {
-        ggml_tensor * t = kv.second;
-        if (!t || t->type != GGML_TYPE_F32 || !t->data) continue;
-        if (kv.first.find("ffn_gate_inp.weight") == std::string::npos) continue;
-        if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) continue;
-        ++n_f32;
-        const uint32_t * u = (const uint32_t *) t->data;
-        const int64_t n = ggml_nelements(t);
-        int64_t i = 0;
-        while (i < n && (u[i] & 0xffff) == 0) ++i;
-        if (i < n) continue;
-        exact.push_back(t);
-        nbytes += (size_t) ((n*sizeof(ggml_bf16_t) + 63) & ~(size_t) 63);
-    }
-    if (exact.empty()) {
-        LLAMA_LOG_WARN("%s: LLAMA_ROUTER_BF16: no router tensor is exact in BF16 (%d F32 routers) => unchanged\n", __func__, n_f32);
-        return;
-    }
-#if defined(_WIN32)
-    char * dst = (char *) _aligned_malloc(nbytes, 64);
-#else
-    char * dst = (char *) aligned_alloc(64, nbytes);
-#endif
-    if (!dst) return;
-    for (auto t : exact) {
-        const uint32_t * u = (const uint32_t *) t->data;
-        const int64_t n = ggml_nelements(t);
-        ggml_bf16_t * d = (ggml_bf16_t *) dst;
-        for (int64_t i = 0; i < n; ++i) d[i].bits = (uint16_t) (u[i] >> 16);
-        t->data  = dst;
-        dst += (n*sizeof(ggml_bf16_t) + 63) & ~(size_t) 63;
-        t->type  = GGML_TYPE_BF16;
-        t->nb[0] = sizeof(ggml_bf16_t);
-        for (int j = 1; j < GGML_MAX_DIMS; ++j) t->nb[j] = t->nb[j-1]*t->ne[j-1];
-    }
-    LLAMA_LOG_WARN("LLAMA_ROUTER_BF16: %d of %d F32 MoE routers are exact in BF16, converted (%.2f MiB)\n",
-            (int) exact.size(), n_f32, nbytes/1024./1024.);
-}
-
 static void llm_minimaxm3_indexer_to_bf16(llama_model & model, bool uses_mmap) {
     std::vector<ggml_tensor *> exact;
     size_t nbytes = 0;
@@ -6544,10 +6496,6 @@ static bool llm_load_tensors(
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
-    if (!dry_run && model.arch == LLM_ARCH_QWEN4EXP) {
-        const char * rb = std::getenv("LLAMA_ROUTER_BF16");
-        if (rb && std::atoi(rb) > 0) llm_qwen4_router_to_bf16(model);
-    }
     if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
                 llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
@@ -6613,43 +6561,10 @@ static bool llm_load_tensors(
                     viewed_weights.insert(it.second->view_src);
                 }
             }
-            // LLAMA_RTR_VIEWS=1 (experiment, unset = off): a weight stored as one [a | b] file tensor is used
-            // through two row views; give each view its own copy of its rows so the loop below repacks it.
-            static const bool rtr_views = []{ const char * e = getenv("LLAMA_RTR_VIEWS"); return e && *e == '1'; }();
-            if (rtr_views) {
-                int n_detached = 0; size_t detached_bytes = 0;
-                for (auto& it : model.tensors_by_name) {
-                    ggml_tensor * t = it.second;
-                    ggml_tensor * src = t->view_src;
-                    if (!src || !viewed_weights.count(src) || src->view_src) continue;
-                    if (!src->data || !src->buffer || !ggml_backend_buffer_is_host(src->buffer)) continue;
-                    const uint8_t * from = (const uint8_t *) src->data + t->view_offs;
-                    if (llama_rtr_skip_name(it.first.c_str()) || llama_rtr_skip_name(ggml_get_name(src))) continue;
-                    if (t->type != src->type || t->ne[2] != 1 || t->ne[3] != 1) continue;
-                    if (t->ne[0] != src->ne[0] || t->nb[1] != src->nb[1] || !ggml_is_contiguous(t)) continue;
-                    if ((ggml_type) iqk_repacked_type(t) == t->type) continue;
-                    const size_t n_size = ggml_nbytes(t);
-                    ggml_backend_buffer_t owned = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), n_size);
-                    if (owned == nullptr) {
-                        throw std::runtime_error(format("unable to allocate repack buffer for view '%s'", it.first.c_str()));
-                    }
-                    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(owned);
-                    std::memcpy(base, from, n_size);
-                    t->view_src = nullptr;
-                    t->view_offs = 0;
-                    t->buffer = owned;
-                    t->data = base;
-                    ggml_backend_buffer_set_usage(owned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                    model.bufs.push_back(owned);
-                    ++n_detached; detached_bytes += n_size;
-                }
-                LLAMA_LOG_INFO("============ LLAMA_RTR_VIEWS: %d row views copied out of their stored tensors (%.1f MiB)\n", n_detached, detached_bytes / 1024.0 / 1024.0);
-            }
             for (auto& it : model.tensors_by_name) {
                 if (ggml_backend_buffer_is_host(it.second->buffer)) {
                     auto orig_type = it.second->type;
                     if (it.second->view_src || viewed_weights.count(it.second)) continue;
-                    if (llama_rtr_skip_name(it.first.c_str())) continue;
                     if (tensor_is_file_aliased(it.second)) {
                         if ((ggml_type) iqk_repacked_type(it.second) != it.second->type) {
                             ++n_skipped;
@@ -8818,7 +8733,6 @@ static size_t llama_output_reserve(
 
     float * output_base = (float *) ggml_backend_buffer_get_base(lctx.buf_output);
 
-    lctx.logits_alias = nullptr;
     lctx.logits = has_logits ? output_base               : nullptr;
     lctx.embd   = has_embd   ? output_base + logits_size : nullptr;
 
@@ -9920,17 +9834,7 @@ static int llama_decode_internal(
                             ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
                         }
                     } else {
-                        // LLAMA_LOGITS_ALIAS=1: a verify decode (one ubatch, every row an output) on the CPU backend
-                        // leaves its rows in the result tensor; hand the sampler that memory instead of copying
-                        static const bool logits_alias_on = []{ const char * e = std::getenv("LLAMA_LOGITS_ALIAS"); return e && *e == '1'; }();
-                        if (logits_alias_on && cparams.mtp_op_type == MTP_OP_NONE && n_outputs_prev == 0 && n_outputs_new == n_outputs &&
-                                res->type == GGML_TYPE_F32 && ggml_is_contiguous(res) && res->ne[0] == (int64_t) n_vocab &&
-                                res->ne[1] == (int64_t) n_outputs_new && res->data != nullptr && res->buffer != nullptr &&
-                                ggml_backend_buffer_is_host(res->buffer) && ggml_backend_is_cpu(backend_res)) {
-                            lctx.logits_alias = (float *) res->data;
-                        } else {
-                            ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
-                        }
+                        ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
                     }
                 }
             }
@@ -13647,7 +13551,7 @@ struct llama_data_write {
         write(&logits_size, sizeof(logits_size));
 
         if (logits_size) {
-            write(ctx->logits_alias ? ctx->logits_alias : ctx->logits, logits_size * sizeof(float));
+            write(ctx->logits, logits_size * sizeof(float));
         }
     }
 
@@ -14309,7 +14213,6 @@ struct llama_data_read {
         }
 
         if (logits_size) {
-            ctx->logits_alias = nullptr;
             read_to(ctx->logits, logits_size * sizeof(float));
         }
     }
@@ -16127,7 +16030,7 @@ void llama_synchronize(struct llama_context * ctx) {
 float * llama_get_logits(struct llama_context * ctx) {
     llama_synchronize(ctx);
 
-    return ctx->logits_alias ? ctx->logits_alias : ctx->logits;
+    return ctx->logits;
 }
 
 float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
@@ -16158,7 +16061,7 @@ float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
             throw std::runtime_error(format("corrupt output buffer (j=%d, n_outputs=%d)", j, ctx->n_outputs));
         }
 
-        return (ctx->logits_alias ? ctx->logits_alias : ctx->logits) + (size_t) j*ctx->model.hparams.n_vocab;
+        return ctx->logits + (size_t) j*ctx->model.hparams.n_vocab;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG

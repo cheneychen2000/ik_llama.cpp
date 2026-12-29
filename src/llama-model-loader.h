@@ -35,9 +35,6 @@ using llama_buf_map = std::unordered_map<uint32_t, ggml_backend_buffer_t>;
 
 struct llama_layer;
 
-// LLAMA_RTR_SKIP=sub1,sub2 (experiment): with -rtr, tensors whose name contains one of the substrings keep their file type
-bool llama_rtr_skip_name(const char * name);
-
 struct llama_model_loader {
     int n_kv      = 0;
     int n_tensors = 0;

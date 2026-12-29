@@ -278,27 +278,6 @@ struct common_speculative_state_mtp : public common_speculative_state {
     }
     // For Gemma 4 external MTP assistant: draft positions are held constant
     bool constant_draft_positions = false;
-    // Stable opt-in timing-based adaptive draft length for MTP (LLAMA_MTP_ADAPT=1).
-    // Starts at n_max (keeps n5's lower round count), samples other arms in fixed
-    // measurement blocks, and switches only when measured decode throughput improves by
-    // a hysteresis margin; periodic probes re-check after content phases change.
-    bool   adapt = false;
-    double adapt_margin = 0.06;
-    int    adapt_min = 3;
-    int    adapt_warmup = 4;
-    int    adapt_block = 12;
-    int    adapt_probe_blocks = 8;
-    double adapt_rew[32] = {};
-    int    adapt_blocks[32] = {};
-    int    adapt_n_cur = 0;
-    int    adapt_rounds = 0;
-    int    adapt_block_rounds = 0;
-    double adapt_block_tokens = 0.0;
-    double adapt_block_us = 0.0;
-    int    adapt_blocks_since_probe = 0;
-    int    adapt_last_max_n = 0;
-    int64_t adapt_t0_us = 0;
-    int    adapt_last_draft = 0;
     int n_embd = 0;
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
@@ -331,21 +310,6 @@ struct common_speculative_state_mtp : public common_speculative_state {
         llama_set_mtp_target_context(ctx_mtp, ctx_tgt);
         n_embd = llama_mtp_state_n_embd(ctx_mtp);
         n_heads_model = std::max(1, llama_model_n_nextn_layer(llama_get_model(ctx_mtp)));
-        if (const char * e = std::getenv("LLAMA_MTP_ADAPT"); e && std::atoi(e) > 0) {
-            adapt = true;
-            if (const char * v = std::getenv("LLAMA_MTP_ADAPT_MARGIN")) adapt_margin = std::atof(v);
-            if (const char * v = std::getenv("LLAMA_MTP_ADAPT_MIN"))    adapt_min    = std::atoi(v);
-            if (const char * v = std::getenv("LLAMA_MTP_ADAPT_WARMUP")) adapt_warmup = std::atoi(v);
-            if (const char * v = std::getenv("LLAMA_MTP_ADAPT_BLOCK"))  adapt_block  = std::atoi(v);
-            if (const char * v = std::getenv("LLAMA_MTP_ADAPT_PROBE"))  adapt_probe_blocks = std::atoi(v);
-            adapt_margin = std::max(0.0, adapt_margin);
-            adapt_min = std::max(1, std::min(adapt_min, 32));
-            adapt_warmup = std::max(0, adapt_warmup);
-            adapt_block = std::max(1, adapt_block);
-            adapt_probe_blocks = std::max(0, adapt_probe_blocks);
-            LOG_INF("%s: MTP adaptive draft length enabled (timing blocks: min=%d warmup=%d block=%d margin=%.3f probe_blocks=%d)\n",
-                    __func__, adapt_min, adapt_warmup, adapt_block, adapt_margin, adapt_probe_blocks);
-        }
 
         LOG_INF("%s: MTP context ready (n_ctx=%d, constant_draft_positions=%s)\n", __func__,
                 llama_n_ctx(ctx_mtp), constant_draft_positions ? "true" : "false");
@@ -367,81 +331,6 @@ struct common_speculative_state_mtp : public common_speculative_state {
         GGML_UNUSED(prompt);
         target_hidden_by_seq.clear();
         draft_cache_by_seq.clear();
-        for (int i = 0; i < 32; ++i) {
-            adapt_rew[i] = 0.0;
-            adapt_blocks[i] = 0;
-        }
-        adapt_n_cur = 0;
-        adapt_rounds = 0;
-        adapt_block_rounds = 0;
-        adapt_block_tokens = 0.0;
-        adapt_block_us = 0.0;
-        adapt_blocks_since_probe = 0;
-        adapt_last_max_n = 0;
-        adapt_t0_us = 0;
-        adapt_last_draft = 0;
-    }
-
-    void adapt_finish_block() {
-        if (adapt_block_us > 0.0 && adapt_n_cur >= 1 && adapt_n_cur < 32) {
-            const double tps = adapt_block_tokens * 1e6 / adapt_block_us;
-            if (adapt_blocks[adapt_n_cur] == 0) {
-                adapt_rew[adapt_n_cur] = tps;
-            } else {
-                adapt_rew[adapt_n_cur] = 0.5 * adapt_rew[adapt_n_cur] + 0.5 * tps;
-            }
-            adapt_blocks[adapt_n_cur]++;
-        }
-        adapt_block_rounds = 0;
-        adapt_block_tokens = 0.0;
-        adapt_block_us = 0.0;
-    }
-
-    void adapt_next_block() {
-        const int cap = std::min(std::max(1, adapt_last_max_n), 32);
-        if (cap <= 1) {
-            adapt_n_cur = cap;
-            adapt_blocks_since_probe = 0;
-            return;
-        }
-        const int lo = std::min(std::max(1, adapt_min), cap);
-        if (adapt_n_cur < lo || adapt_n_cur > cap) {
-            adapt_n_cur = cap;
-        }
-        const int arms[2] = { lo, cap };
-        const int n_arms = (lo == cap) ? 1 : 2;
-        for (int ai = 0; ai < n_arms; ++ai) {
-            const int n = arms[ai];
-            if (adapt_blocks[n] == 0) {
-                adapt_n_cur = n;
-                adapt_blocks_since_probe = 0;
-                return;
-            }
-        }
-        int best = adapt_n_cur;
-        double best_rew = adapt_rew[adapt_n_cur];
-        for (int ai = 0; ai < n_arms; ++ai) {
-            const int n = arms[ai];
-            if (adapt_blocks[n] > 0 && adapt_rew[n] > best_rew) {
-                best_rew = adapt_rew[n];
-                best = n;
-            }
-        }
-        if (adapt_probe_blocks > 0 && n_arms > 1 &&
-                adapt_blocks_since_probe + 1 >= adapt_probe_blocks) {
-            const int probe = (adapt_n_cur == lo) ? cap : lo;
-            if (adapt_blocks[probe] > 0) {
-                adapt_n_cur = probe;
-                adapt_blocks_since_probe = 0;
-                return;
-            }
-        }
-        if (best != adapt_n_cur && best_rew > adapt_rew[adapt_n_cur] * (1.0 + adapt_margin)) {
-            adapt_n_cur = best;
-            adapt_blocks_since_probe = 0;
-        } else {
-            adapt_blocks_since_probe++;
-        }
     }
 
     void draft(
@@ -483,41 +372,20 @@ struct common_speculative_state_mtp : public common_speculative_state {
         const auto hidden_it = target_hidden_by_seq.find(seq_id);
         if (hidden_it == target_hidden_by_seq.end() || (int) hidden_it->second.size() != n_embd) {
             LOG_WRN("%s: missing target hidden state for seq_id %d\n", __func__, (int) seq_id);
-            adapt_t0_us = 0;
-            adapt_last_draft = 0;
             result.clear();
             return;
         }
 
         if (!llama_set_draft_input_hidden_state_copy(ctx, hidden_it->second.data(), hidden_it->second.size())) {
-            adapt_t0_us = 0;
-            adapt_last_draft = 0;
             result.clear();
             return;
         }
-
-        int n_draft = params.n_max;
-        if (adapt) {
-            adapt_last_max_n = params.n_max;
-            const int cap = std::min(std::max(1, params.n_max), 32);
-            if (adapt_n_cur < 1 || adapt_n_cur > cap) {
-                adapt_n_cur = cap;
-                adapt_blocks_since_probe = 0;
-            }
-            if (adapt_rounds < adapt_warmup) {
-                adapt_n_cur = cap;
-            }
-            n_draft = adapt_n_cur;
-            adapt_rounds++;
-            adapt_t0_us = ggml_time_us();
-        }
-        n_draft = std::max(1, std::min(n_draft, params.n_max));
 
         result = mtp_speculative_gen_draft(
             *this,
             smpl,
             ctx,
-            n_draft,
+            params.n_max,
             params.p_min,
             params.mtp_heads,
             id_last,
@@ -525,25 +393,10 @@ struct common_speculative_state_mtp : public common_speculative_state {
             seq_id,
             constant_draft_positions
         );
-        adapt_last_draft = (int) result.size();
     }
 
     void accept(uint16_t n_accepted) override {
-        if (!adapt) {
-            return;
-        }
-        const int64_t elapsed_us = adapt_t0_us > 0 ? ggml_time_us() - adapt_t0_us : 0;
-        adapt_t0_us = 0;
-        if (adapt_last_draft > 0 && elapsed_us > 100 && adapt_rounds > adapt_warmup) {
-            adapt_block_tokens += (double) n_accepted + 1.0;
-            adapt_block_us += (double) elapsed_us;
-            adapt_block_rounds++;
-            if (adapt_block_rounds >= adapt_block) {
-                adapt_finish_block();
-                adapt_next_block();
-            }
-        }
-        adapt_last_draft = 0;
+        GGML_UNUSED(n_accepted);
     }
 };
 
