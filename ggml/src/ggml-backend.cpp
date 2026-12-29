@@ -3151,6 +3151,57 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+struct ggml_backend_sched_snapshot {
+    std::vector<ggml_backend_sched_split> splits;
+    bool has_reduce;
+};
+
+ggml_backend_sched_snapshot_t ggml_backend_sched_snapshot_save(ggml_backend_sched_t sched, const struct ggml_cgraph * graph) {
+    if (!sched || !graph || !sched->is_alloc || sched->n_backends != 1 || sched->n_copies != 1 ||
+        sched->split_mode_graph || sched->n_graph_inputs != 0 || sched->n_splits < 1) {
+        return nullptr;
+    }
+    for (int i = 0; i < sched->n_splits; ++i) {
+        const ggml_backend_sched_split & s = sched->splits[i];
+        // the split views must point into this graph's node array, which outlives the snapshot
+        if (s.n_inputs != 0 || s.graph.n_nodes < 0 || s.i_start < 0 || s.i_end > graph->n_nodes ||
+            s.graph.nodes != graph->nodes + s.i_start || s.graph.n_nodes != s.i_end - s.i_start) {
+            return nullptr;
+        }
+    }
+    auto * snap = new ggml_backend_sched_snapshot;
+    snap->splits.assign(sched->splits, sched->splits + sched->n_splits);
+    snap->has_reduce = sched->has_reduce;
+    return snap;
+}
+
+bool ggml_backend_sched_snapshot_restore(ggml_backend_sched_t sched, ggml_backend_sched_snapshot_t snap) {
+    if (!sched || !snap || snap->splits.empty() || sched->n_backends != 1 || sched->n_copies != 1 || sched->split_mode_graph) {
+        return false;
+    }
+    const int n = (int) snap->splits.size();
+    if (n > sched->splits_capacity) {
+        sched->splits = (ggml_backend_sched_split *) realloc(sched->splits, n * sizeof(struct ggml_backend_sched_split));
+        GGML_ASSERT(sched->splits != NULL);
+        sched->splits_capacity = n;
+    }
+    memcpy(sched->splits, snap->splits.data(), n * sizeof(struct ggml_backend_sched_split));
+    sched->n_splits       = n;
+    sched->n_graph_inputs = 0;
+    sched->has_reduce     = snap->has_reduce;
+    // what ggml_sched_prepare_graph() leaves behind outside split-mode-graph
+    for (auto & item : sched->own_cpy   ) item = false;
+    for (auto & item : sched->needs_sync) item = true;
+    // the hash set still describes the last split graph; this graph was split from a clean state
+    sched->is_reset = false;
+    sched->is_alloc = true;
+    return true;
+}
+
+void ggml_backend_sched_snapshot_free(ggml_backend_sched_snapshot_t snap) {
+    delete snap;
+}
+
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
     ggml_backend_sched_synchronize(sched);

@@ -12,12 +12,41 @@ void llama_numa_free_kv_copies(struct llama_kv_cache & cache);
 #endif
 class llama_moe_cache;
 
+#include "ggml.h"
+#include "ggml-backend.h"
+
 #include <vector>
 #include <map>
 #include <tuple>
 #include <set>
 #include <bit>
 #include <memory>
+
+// LLAMA_DRAFT_HEAD_DYNAMIC: per-context (per MTP slot) copy of the qwen4exp draft hot-row matrix
+// with spare capacity. Rows [0, n_base) are the permanent static base (same bytes as
+// model.output_draft); rows [n_base, n_real) are token ids seen in the request (prompt + accepted),
+// appended as independent quantized rows. Rows [n_real, k_graph) are padding copies of row 0
+// (ids[j] = ids[0]) so that the graph shape (hdr.ne[1] = k_graph) changes only every 256 rows.
+struct llama_draft_dyn {
+    ggml_tensor           hdr;                  // matmul weight header handed to the graph builder
+    ggml_backend_buffer_t buf       = nullptr;
+    size_t                row_size  = 0;
+    int64_t               n_base    = 0;
+    int64_t               n_real    = 0;
+    int64_t               cap       = 0;        // max real rows (LLAMA_DRAFT_HEAD_MAX)
+    int64_t               cap_alloc = 0;        // allocated rows (cap rounded up to 256)
+    int64_t               k_graph   = 0;
+    std::vector<int32_t>  ids;                  // size k_graph, row -> vocab id
+    std::vector<int32_t>  row_of;               // vocab id -> row or -1 (real rows only)
+    // per-request statistics (log lines)
+    int64_t               n_req          = 0;
+    int64_t               req_added      = 0;
+    int64_t               req_added_prompt = 0;
+    double                req_append_ms  = 0.0;
+    bool                  req_prompt_phase = true;
+    bool                  log_pending    = false;
+    bool                  cap_hit        = false;
+};
 
 struct llama_swa_window_view {
     int64_t w_view  = 0;
@@ -509,6 +538,9 @@ struct llama_context {
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     size_t  logits_size = 0; // capacity (of floats) for logits
     float * logits      = nullptr;
+    // LLAMA_LOGITS_ALIAS=1: verify rows of the last decode are read straight from the graph result tensor
+    // (host memory) instead of a copy in `logits`; cleared by every llama_output_reserve()
+    float * logits_alias = nullptr;
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
     size_t  output_size = 0; // capacity (of tokens positions) for the output buffers
@@ -919,6 +951,23 @@ struct llama_context {
     struct Prev;
     std::unique_ptr<Prev> prev;
     std::unique_ptr<Prev> prev_mtp;
+    // LLAMA_GRAPH_SLOTS=N (2..16, unset = off): besides `prev`, keep up to N built main-model decode graphs,
+    // each in its own metadata buffer with its input bindings and scheduler splits; all share the one
+    // compute buffer. `prev` then always describes graph_slots[graph_slot_active] (or a non-slot graph
+    // when graph_slot_active < 0). Types are defined in llama.cpp.
+    struct GraphSlot;
+    std::vector<std::unique_ptr<GraphSlot>> graph_slots;
+    int      graph_slot_active = -1;
+    uint64_t graph_slot_tick   = 0;
+    // when set, llm_build_context::init() builds into this buffer instead of buf_compute_meta
+    uint8_t * graph_meta_override      = nullptr;
+    size_t    graph_meta_override_size = 0;
+    void clear_graph_slots();   // invalidates every slot (keeps the buffers); no-op when there are none
+    // LLAMA_GRAPH_SLOTS_MTP=N: the same cache for MTP-op decodes (draft / update / warmup), paired with prev_mtp
+    std::vector<std::unique_ptr<GraphSlot>> graph_slots_mtp;
+    int  graph_slot_active_mtp = -1;
+    void clear_graph_slots_mtp();
+    llama_draft_dyn * draft_dyn = nullptr; // owned; created lazily by llama_draft_head_dynamic_reset/add
     int32_t mtp_step_idx = 0;
     int32_t mtp_n_heads = 0;
 

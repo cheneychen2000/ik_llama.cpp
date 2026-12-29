@@ -9752,6 +9752,19 @@ bool is_forbidden_tensor(const std::string& name) {
     for (auto & match : k_patterns) {
         if (auto pos = name.find(match); pos != std::string::npos) return true;
     }
+    // Keep the LM head plain (row-major) when the SF1Bit 1-bit sign-screen path is enabled,
+    // since that path dequantizes single weight rows and cannot read row-interleaved types.
+    if (name == "output.weight" || name.find("shared_head.head") != std::string::npos) {
+        const char * m  = getenv("LLAMA_MODCHIP_SF1BIT");
+        const char * em = getenv("MODCHIP_SF1BIT_MTP");
+        const char * et = getenv("MODCHIP_SF1BIT_TGT");
+        const bool mode_on = m && m[0] && strcmp(m, "off") != 0 && strcmp(m, "0") != 0;
+        const bool mtp_on  = em && atoi(em) > 0;
+        const bool tgt_on  = et && atoi(et) > 0;
+        if (mode_on || mtp_on || tgt_on) {
+            return true;
+        }
+    }
     return false;
 }
 }

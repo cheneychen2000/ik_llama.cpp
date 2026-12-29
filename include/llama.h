@@ -1783,6 +1783,11 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
 
     LLAMA_API void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float * hidden_state);
 
+    // LLAMA_DRAFT_HEAD_DYNAMIC: per-context appendable copy of the qwen4exp draft hot-row head
+    LLAMA_API void    llama_draft_head_dynamic_reset(struct llama_context * ctx);
+    LLAMA_API int32_t llama_draft_head_dynamic_add(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
+    LLAMA_API void    llama_draft_head_dynamic_report(struct llama_context * ctx);
+
     LLAMA_API bool llama_reload_changed_tensors(struct llama_context * ctx);
 
     LLAMA_API uint32_t llama_compute_analytical_imatrix(

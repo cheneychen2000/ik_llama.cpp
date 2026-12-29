@@ -1937,7 +1937,7 @@ bool llama_model_loader::load_all_data(
             if (defer_ple && !ple_tensor_index.empty() && lmlocks == nullptr &&
                     cur->buffer == nullptr && cur->view_src == nullptr && n_size > 0 &&
                     !ple_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
-                    ((defer_copy_dense && !mappings.at(weight->idx)->is_anonymous()) || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
+                    ((defer_copy_dense && !mappings.at(weight->idx)->is_anonymous()) || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type && !llama_rtr_skip_name(ggml_get_name(cur))))) {
                 bool has_views = false;
                 for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
                     if (v->view_src == cur) {
@@ -2459,4 +2459,26 @@ void llm_load_hadamard(llama_model_loader & ml, llama_model & model) {
 
     LLAMA_LOG_INFO("%s: PrismML Hadamard enabled: %zu rotated weights, %u sign widths, %zu inverse rows, block %u\n",
             __func__, weight_names.size(), (uint32_t) signs_by_width.size(), inverse_names.size(), block_size);
+}
+
+
+bool llama_rtr_skip_name(const char * name) {
+    static const std::vector<std::string> subs = []{
+        std::vector<std::string> v;
+        const char * e = getenv("LLAMA_RTR_SKIP");
+        if (e) {
+            std::string all(e);
+            size_t p0 = 0;
+            while (p0 <= all.size()) {
+                size_t p1 = all.find(',', p0);
+                if (p1 == std::string::npos) p1 = all.size();
+                if (p1 > p0) v.push_back(all.substr(p0, p1 - p0));
+                p0 = p1 + 1;
+            }
+        }
+        return v;
+    }();
+    if (subs.empty() || !name) return false;
+    for (const auto & s : subs) if (strstr(name, s.c_str())) return true;
+    return false;
 }

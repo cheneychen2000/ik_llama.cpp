@@ -5267,6 +5267,10 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
 #endif
 }
 
+#if !defined(GGML_SF1BIT_DISABLE)
+#include "sf1bit_lmhead.h"
+#endif
+
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
 inline static void ggml_critical_section_end(void) {
@@ -19652,6 +19656,10 @@ static bool ggml_nt_aec_fold(const struct ggml_cgraph * cgraph, int node_n, cons
 
 #endif
 
+#if !defined(GGML_SF1BIT_DISABLE)
+static bool ggml_sf1bit_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+#endif
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -19695,6 +19703,12 @@ static int ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#if !defined(GGML_SF1BIT_DISABLE)
+    if (ggml_sf1bit_try_mul_mat(params, dst)) {
+        return node_n;
+    }
+#endif
 
 #if GGML_USE_IQK_MULMAT
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
@@ -26809,6 +26823,30 @@ static void ggml_compute_forward_solve_tri(const struct ggml_compute_params * pa
     }
 }
 
+// LLAMA_DN_REPLAY=1: per-step recurrent checkpoints become "state before the batch + per-token operands";
+// a rollback replays the accepted tokens through the same kernel (ggml_dn_replay_run).
+#define GGML_DN_REPLAY_MAX 256
+struct ggml_dn_replay_meta { const float * buf; int head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs; };
+static struct ggml_dn_replay_meta g_dn_replay[GGML_DN_REPLAY_MAX];
+static int g_dn_replay_n = 0;
+static bool ggml_dn_replay_enabled(void) {
+    static int v = -1;
+    if (v < 0) { const char * e = getenv("LLAMA_DN_REPLAY"); v = (e && *e == '1') ? 1 : 0; }
+    return v == 1;
+}
+static struct ggml_dn_replay_meta * ggml_dn_replay_find(const float * buf, bool create) {
+    for (int i = 0; i < g_dn_replay_n; ++i) if (g_dn_replay[i].buf == buf) return &g_dn_replay[i];
+    if (!create || g_dn_replay_n >= GGML_DN_REPLAY_MAX) return NULL;
+    memset(&g_dn_replay[g_dn_replay_n], 0, sizeof(g_dn_replay[0]));
+    g_dn_replay[g_dn_replay_n].buf = buf;
+    return &g_dn_replay[g_dn_replay_n++];
+}
+bool ggml_dn_replay_available(const void * ckpt_buf) {
+    if (!ggml_dn_replay_enabled()) return false;
+    const struct ggml_dn_replay_meta * m = ggml_dn_replay_find((const float *) ckpt_buf, false);
+    return m && m->n_tokens > 1;
+}
+
 // ggml_compute_forward_delta_net
 
 static void ggml_compute_forward_kda_f32(int32_t ith, int32_t nth, struct ggml_tensor * dst) {
@@ -26967,6 +27005,13 @@ static void ggml_compute_forward_delta_net_f32(
     const struct ggml_tensor * src6 = dst->src[6];
     const struct ggml_tensor * src7 = dst->src[7];
 
+    // whatever path runs below, the checkpoint buffer no longer holds a replay log unless this op writes one
+    struct ggml_dn_replay_meta * dn_meta = NULL;
+    if (src6 && params->ith == 0 && ggml_dn_replay_enabled()) {
+        dn_meta = ggml_dn_replay_find((const float *) src6->data, true);
+        if (dn_meta) dn_meta->n_tokens = 0;
+    }
+
     if (src3->ne[1] != 1) {
         ggml_compute_forward_kda_f32(params->ith, params->nth, dst);
         return;
@@ -27011,6 +27056,25 @@ static void ggml_compute_forward_delta_net_f32(
     if (src6) {
         GGML_ASSERT(src6->type == GGML_TYPE_F32);
         GGML_ASSERT(src6->ne[0] >= (n_tokens - 1)*state_step_stride);
+    }
+
+    if (saved_steps && ggml_dn_replay_enabled() && n_seqs == 1 && n_tokens > 1 && n_tokens < 32 &&
+            (head_dim == 64 || head_dim == 128)) {
+        // every thread derives the same decision from the shapes; worker 0 owns the registry entry
+        const int64_t log_floats = 2*head_dim*n_tokens*(n_heads/gqa_ratio) + head_dim*n_tokens*n_heads + 2*n_tokens*n_heads;
+        if (src6->ne[0] >= 2*state_step_stride && log_floats <= state_step_stride &&
+                iqk_fused_delta_net_ex(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
+                    src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+                    q_data, k_data, v_data, g_data, beta_data, state_in,
+                    out_data, state_working, saved_steps, (int) state_step_stride, ith, nth, (int) n_tokens, 1)) {
+            if (dn_meta) {
+                static bool dn_said = false;
+                if (!dn_said) { dn_said = true; fprintf(stderr, "delta-net replay log active: head_dim=%d n_heads=%d n_tokens=%d ckpt_floats=%lld\n", (int) head_dim, (int) n_heads, (int) n_tokens, (long long) src6->ne[0]); }
+                dn_meta->head_dim = (int) head_dim; dn_meta->n_heads = (int) n_heads; dn_meta->gqa_ratio = gqa_ratio;
+                dn_meta->repeat_type = repeat_type; dn_meta->n_seqs = (int) n_seqs; dn_meta->n_tokens = (int) n_tokens;
+            }
+            return;
+        }
     }
 
     iqk_fused_delta_net_fn * kernel = iqk_fused_delta_net;
@@ -31926,8 +31990,37 @@ static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
     pin_cpu(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
     return true;
 }
+#elif defined(_WIN32)
+static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
+
+static bool pin_cpu(int cpu) {
+    if (cpu < 0 || cpu >= 64) {
+        return false;
+    }
+    const DWORD_PTR mask = ((DWORD_PTR)1) << cpu;
+    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+}
+
+// An explicit CPU list takes precedence over NUMA placement.
+static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
+    if (cplan == NULL || cplan->cpu_affinity == NULL || cplan->n_cpu_affinity <= 0) {
+        return false;
+    }
+
+    if (thread_n == 0 && cplan->n_threads > cplan->n_cpu_affinity) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "warning: n_threads (%d) exceeds the %d CPUs in the affinity list, threads are stacked\n",
+                    cplan->n_threads, cplan->n_cpu_affinity);
+        }
+    }
+
+    pin_cpu(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
+    return true;
+}
 #else
-// TODO: Windows etc.
+// TODO: other platforms
 // (the linux implementation may also work on BSD, someone should test)
 static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
 static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
@@ -32535,6 +32628,17 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     const bool restore_affinity =
         (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) &&
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
+#elif defined(_WIN32)
+    DWORD_PTR saved_affinity = 0;
+    bool restore_affinity = false;
+    if (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) {
+        DWORD_PTR proc_mask = 0;
+        DWORD_PTR sys_mask  = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+            saved_affinity = SetThreadAffinityMask(GetCurrentThread(), proc_mask);
+            restore_affinity = (saved_affinity != 0);
+        }
+    }
 #endif
 
     struct ggml_compute_state_shared state_shared = {
@@ -32635,6 +32739,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (restore_affinity) {
         set_cpu_mask(&saved_affinity);
     }
+#elif defined(_WIN32)
+    if (restore_affinity) {
+        SetThreadAffinityMask(GetCurrentThread(), saved_affinity);
+    }
 #endif
 
     return state_shared.ec;
@@ -32697,6 +32805,52 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     UNUSED(n_items);
     return false;
 #endif
+}
+
+// Rebuild the recurrent state after `step`+1 tokens of the last checkpointed batch: start from the state saved
+// before the batch and run the logged operands through the kernel that produced the original (same code, same
+// order, so the result is bit-identical). Uses the thread team of the last ggml_graph_compute.
+bool ggml_dn_replay_run(const struct ggml_dn_replay_job * jobs, int n_jobs) {
+    if (n_jobs <= 0) return true;
+    size_t scratch_floats = 0;
+    for (int j = 0; j < n_jobs; ++j) {
+        const struct ggml_dn_replay_meta * m = ggml_dn_replay_find((const float *) jobs[j].ckpt_buf, false);
+        if (!m || m->n_tokens <= 1 || jobs[j].step < 0 || jobs[j].step + 1 > m->n_tokens || m->n_seqs != 1) return false;
+        const size_t f = (size_t) m->head_dim*m->n_heads*m->n_tokens;
+        if (f > scratch_floats) scratch_floats = f;
+    }
+    static float * scratch = NULL; static size_t scratch_cap = 0;   // per-token outputs of the replay, discarded
+    if (scratch_cap < scratch_floats) { free(scratch); scratch = (float *) malloc(scratch_floats*sizeof(float)); scratch_cap = scratch_floats; }
+    if (!scratch) { scratch_cap = 0; return false; }
+    int nt = 1;
+    { static bool said = false; if (!said) { said = true; fprintf(stderr, "delta-net replay restore active: %d jobs, step %d\n", n_jobs, jobs[0].step); } }
+#if defined(GGML_USE_OPENMP)
+    nt = g_hc_n_threads > 1 ? g_hc_n_threads : 1;
+    #pragma omp parallel num_threads(nt)
+#endif
+    {
+#if defined(GGML_USE_OPENMP)
+        const int ith = omp_get_thread_num();
+        const int nth = omp_get_num_threads();
+#else
+        const int ith = 0, nth = 1;
+#endif
+        for (int j = 0; j < n_jobs; ++j) {
+            const struct ggml_dn_replay_meta * m = ggml_dn_replay_find((const float *) jobs[j].ckpt_buf, false);
+            const int hd = m->head_dim, nh = m->n_heads, nl = m->n_tokens;
+            const size_t ss  = (size_t) hd*hd*nh;                       // one state
+            const size_t lqk = (size_t) hd*nl*(nh/m->gqa_ratio);
+            const size_t lv  = (size_t) hd*nl*nh;
+            const size_t lgb = (size_t) nl*nh;
+            const float * s0 = (const float *) jobs[j].ckpt_buf;
+            const float * lg = s0 + ss;
+            iqk_fused_delta_net_ex(hd, nh, m->gqa_ratio, m->repeat_type, jobs[j].step + 1, 1,
+                    (size_t) hd, (size_t) hd*nl, lv,
+                    lg, lg + lqk, lg + 2*lqk, lg + 2*lqk + lv, lg + 2*lqk + lv + lgb,
+                    s0, scratch, (float *) jobs[j].state, NULL, (int) ss, ith, nth, nl, 0);
+        }
+    }
+    return true;
 }
 
 enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads) {
