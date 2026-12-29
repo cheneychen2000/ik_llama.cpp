@@ -703,8 +703,6 @@ void llama_context::reset_scheduler() {
     ggml_backend_sched_reset(sched);
     prev.reset();
     prev_mtp.reset();
-    clear_graph_slots();
-    clear_graph_slots_mtp();
 }
 
 static void why_not_reuse_previous(const llama_batch & u_batch, const llama_context & ctx, const llama_context::Prev * the_prev,
@@ -777,287 +775,6 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
         why_not_reuse_previous(u_batch, *this, the_prev, seq_fingerprint, model_state_hash);
     }
     return result;
-}
-
-// ---- LLAMA_GRAPH_SLOTS: per-shape cache of built main-model decode graphs (inert when unset)
-// Every llama_context field a graph build writes and llama_set_inputs()/update_cache_copies() read
-// afterwards. A slot keeps its own copy; activating the slot copies it back into the context.
-#define LLAMA_GRAPH_SLOT_FIELDS(X) \
-    X(inp_tokens) X(inp_engram_rows) X(inp_engram_gate_ids) X(inp_engram_gate_mask) X(inp_embd) X(inp_pos) \
-    X(inp_out_ids) X(inp_KQ_mask) X(inp_KQ_mask_swa) X(inp_KQ_mask_swa_win) X(inp_K_shift) X(inp_mean) \
-    X(inp_cls) X(inp_s_copy) X(inp_s_mask) X(inp_s_seq) X(inp_s_seq_qnext) X(inp_ssm_ids) X(inp_pos_q) \
-    X(inp_pos_k) X(inp_pos_k_swa) X(inp_rel_pos) X(inp_rel_pos_swa) X(inp_ple_rows) X(inp_pos_bucket) \
-    X(inp_embd_enc) X(inp_KQ_mask_cross) X(inp_scale) X(inp_reasoning_effort) X(inp_mtp_states) \
-    X(inp_mtp_carry) X(inp_dsa_sink) X(inp_kpool_cells) X(inp_kpool_bias) X(inp_kpool_tail) \
-    X(inp_kpool_ape_slots) X(inp_kpool_win_cells) X(inp_kpool_win_pools) X(inp_msa_cells) X(inp_msa_bias) \
-    X(inp_qsa) X(kpool_n_scatter) X(swa_window_view) X(cache_copies) X(dsa_cache_copies)
-
-struct llama_context::GraphSlot {
-    bool     valid    = false;
-    uint64_t last_use = 0;
-    Prev     key {};                        // key.graph lives in meta
-    std::unique_ptr<uint8_t[]> meta;        // not zero-filled: pages the build never touches stay unbacked
-    size_t   meta_size = 0;
-    ggml_backend_sched_snapshot_t snap = nullptr;
-#define LLAMA_GRAPH_SLOT_DECL(f) decltype(llama_context::f) f {};
-    LLAMA_GRAPH_SLOT_FIELDS(LLAMA_GRAPH_SLOT_DECL)
-#undef LLAMA_GRAPH_SLOT_DECL
-
-    GraphSlot() = default;
-    GraphSlot(const GraphSlot &) = delete;
-    GraphSlot & operator=(const GraphSlot &) = delete;
-    ~GraphSlot() {
-        if (snap) {
-            ggml_backend_sched_snapshot_free(snap);
-        }
-    }
-};
-
-static void llama_graph_slot_save(const llama_context & lctx, llama_context::GraphSlot & s) {
-#define LLAMA_GRAPH_SLOT_SAVE(f) s.f = lctx.f;
-    LLAMA_GRAPH_SLOT_FIELDS(LLAMA_GRAPH_SLOT_SAVE)
-#undef LLAMA_GRAPH_SLOT_SAVE
-}
-
-static void llama_graph_slot_load(llama_context & lctx, const llama_context::GraphSlot & s) {
-#define LLAMA_GRAPH_SLOT_LOAD(f) lctx.f = s.f;
-    LLAMA_GRAPH_SLOT_FIELDS(LLAMA_GRAPH_SLOT_LOAD)
-#undef LLAMA_GRAPH_SLOT_LOAD
-}
-
-static int llama_graph_slots_env() {
-    static const int n = [] {
-        const char * e = std::getenv("LLAMA_GRAPH_SLOTS");
-        const int v = e ? std::atoi(e) : 0;
-        return v >= 2 ? std::min(v, 16) : 0;
-    }();
-    return n;
-}
-
-// larger ubatches (prompt chunks) take the single-graph path and never evict a slot
-static int32_t llama_graph_slots_max_tokens() {
-    static const int32_t n = [] {
-        const char * e = std::getenv("LLAMA_GRAPH_SLOTS_MAX_TOKENS");
-        const int v = e ? std::atoi(e) : 0;
-        return v > 0 ? (int32_t) v : (int32_t) 16;
-    }();
-    return n;
-}
-
-void llama_context::clear_graph_slots() {
-    for (auto & s : graph_slots) {
-        s->valid = false;
-        if (s->snap) {
-            ggml_backend_sched_snapshot_free(s->snap);
-            s->snap = nullptr;
-        }
-    }
-    graph_slot_active = -1;
-}
-
-// LLAMA_GRAPH_SLOTS_MTP=N (2..16, unset = off): slots for MTP-op decodes, independent of LLAMA_GRAPH_SLOTS
-static int llama_graph_slots_mtp_env() {
-    static const int n = [] {
-        const char * e = std::getenv("LLAMA_GRAPH_SLOTS_MTP");
-        const int v = e ? std::atoi(e) : 0;
-        return v >= 2 ? std::min(v, 16) : 0;
-    }();
-    return n;
-}
-
-static bool llama_graph_slots_mtp_unhandled() {
-    return false;
-}
-
-void llama_context::clear_graph_slots_mtp() {
-    for (auto & s : graph_slots_mtp) {
-        s->valid = false;
-        if (s->snap) {
-            ggml_backend_sched_snapshot_free(s->snap);
-            s->snap = nullptr;
-        }
-    }
-    graph_slot_active_mtp = -1;
-}
-
-// LLAMA_GRAPH_SLOTS: the context may keep decode graphs in slots. Only the main model of a
-// single-backend qwen4exp context: the binding list above covers that builder, the scheduler
-// snapshot needs one backend. When this is true a rebuild resets the scheduler without dropping
-// the other slots.
-static bool llama_graph_slots_ctx(const llama_context & lctx, bool is_dflash_decode) {
-    return llama_graph_slots_env() > 0 &&
-           lctx.cparams.graph_reuse &&
-           lctx.cparams.mtp_op_type == MTP_OP_NONE &&
-           lctx.cparams.cb_eval == nullptr &&
-           lctx.model.arch == LLM_ARCH_QWEN4EXP &&
-           lctx.lora_adapters.empty() &&
-           !is_dflash_decode &&
-           lctx.dflash.capture == nullptr &&
-           lctx.moe_cache == nullptr &&
-           ggml_backend_sched_get_n_backends(lctx.sched) == 1;
-}
-
-// LLAMA_GRAPH_SLOTS_MTP: the same for the MTP ops (draft / update / warmup) of a qwen4exp context,
-// paired with prev_mtp.
-static bool llama_graph_slots_mtp_ctx(const llama_context & lctx, bool is_dflash_decode) {
-    return llama_graph_slots_mtp_env() > 0 &&
-           !llama_graph_slots_mtp_unhandled() &&
-           lctx.cparams.graph_reuse &&
-           lctx.cparams.mtp_op_type != MTP_OP_NONE &&
-           lctx.cparams.cb_eval == nullptr &&
-           lctx.model.arch == LLM_ARCH_QWEN4EXP &&
-           lctx.lora_adapters.empty() &&
-           !is_dflash_decode &&
-           lctx.dflash.capture == nullptr &&
-           lctx.moe_cache == nullptr &&
-           ggml_backend_sched_get_n_backends(lctx.sched) == 1;
-}
-
-// the slot set of a kind: main model (prev) or MTP ops (prev_mtp)
-static std::vector<std::unique_ptr<llama_context::GraphSlot>> & llama_graph_slots_of(llama_context & lctx, bool mtp) {
-    return mtp ? lctx.graph_slots_mtp : lctx.graph_slots;
-}
-static const std::vector<std::unique_ptr<llama_context::GraphSlot>> & llama_graph_slots_of(const llama_context & lctx, bool mtp) {
-    return mtp ? lctx.graph_slots_mtp : lctx.graph_slots;
-}
-static int & llama_graph_slot_active_of(llama_context & lctx, bool mtp) {
-    return mtp ? lctx.graph_slot_active_mtp : lctx.graph_slot_active;
-}
-
-// every slot of both kinds except (mtp, keep): their graphs point into a compute buffer that was freed
-static void llama_graph_slots_invalidate_except(llama_context & lctx, bool mtp, int keep) {
-    for (int k = 0; k < 2; ++k) {
-        auto & slots = llama_graph_slots_of(lctx, k == 1);
-        for (int i = 0; i < (int) slots.size(); ++i) {
-            if (!((k == 1) == mtp && i == keep)) {
-                slots[i]->valid = false;
-            }
-        }
-    }
-}
-
-// the key test of can_reuse_graph() against a slot instead of prev/prev_mtp, without the K/V copy
-// patching, which llama_graph_slot_activate() does after the binding is loaded
-static bool llama_graph_slot_matches(const llama_context & lctx, const llama_context::GraphSlot & s,
-        const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
-    const auto & p  = s.key;
-    const auto & kv = lctx.kv_self;
-    if (!s.valid || !p.graph) return false;
-    if (lctx.qsa_pooled_stale) return false;
-    if (s.inp_kpool_win_pools != nullptr && s.inp_kpool_win_pools->ne[0] != lctx.kpool_n_win) return false;
-    if (u_batch.embd) return false;
-    if (seq_fingerprint != p.seq_fingerprint) return false;
-    if (model_state_hash != p.model_state_hash) return false;
-    if (p.save_per_step_ssm != kv.save_per_step_ssm ||
-        p.per_step_max_allocated != kv.ckpt.per_step_max_allocated) return false;
-    if (kv.any_compacted()) {
-        const auto view = llama_swa_calc_window_view_compact(
-                (int64_t) kv.live_swa() + u_batch.n_tokens, kv.sink_rows,
-                u_batch.n_tokens, kv.window_swa,
-                llama_kv_cache::get_padding(lctx.cparams.flash_attn));
-        if (view.w_view != p.swa_w_view || view.win_off != p.swa_win_off) {
-            return false;
-        }
-    }
-    return u_batch.all_seq_id == p.all_seq_id &&
-           kv.head > 0 &&
-           kv.n == (uint32_t) p.n_kv &&
-           lctx.n_outputs == p.n_outputs &&
-           u_batch.n_tokens == p.n_tokens &&
-           lctx.cparams.mtp_op_type == p.mtp_op_type &&
-           lctx.mtp_step_idx == p.mtp_step_idx &&
-           lctx.mtp_n_heads == p.mtp_n_heads;
-}
-
-static int llama_graph_slot_find(const llama_context & lctx, bool mtp, const llama_batch & u_batch,
-        uint64_t seq_fingerprint, uint64_t model_state_hash) {
-    const auto & slots  = llama_graph_slots_of(lctx, mtp);
-    const int    active = mtp ? lctx.graph_slot_active_mtp : lctx.graph_slot_active;
-    const bool   tested = mtp ? lctx.prev_mtp != nullptr : lctx.prev != nullptr;
-    for (int i = 0; i < (int) slots.size(); ++i) {
-        if (i == active && tested) continue; // can_reuse_graph() already tested it through prev / prev_mtp
-        if (llama_graph_slot_matches(lctx, *slots[i], u_batch, seq_fingerprint, model_state_hash)) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-// Make slot i of a kind the current graph: its input bindings into the context, its splits into the
-// scheduler, prev (or prev_mtp) = its key, K/V copies patched for the current head. The other kind's
-// prev/active slot is dropped: the scheduler and the bindings no longer describe its graph. On false the
-// caller rebuilds (it resets the scheduler and both prevs), and the slot is invalid.
-static bool llama_graph_slot_activate(llama_context & lctx, bool mtp, int i) {
-    auto & s = *llama_graph_slots_of(lctx, mtp)[i];
-    llama_graph_slot_load(lctx, s);
-    bool ok = s.snap != nullptr && ggml_backend_sched_snapshot_restore(lctx.sched, s.snap);
-    if (!ok) {
-        // no snapshot: split and allocate again. Its tensors keep their data pointers, ggml-alloc
-        // only (re)initializes tensors without data, so the graph keeps its own layout.
-        ggml_backend_sched_reset(lctx.sched);
-        ok = ggml_backend_sched_alloc_graph(lctx.sched, s.key.graph);
-    }
-    llama_graph_slot_active_of(lctx, mtp)  = i;
-    llama_graph_slot_active_of(lctx, !mtp) = -1;
-    (mtp ? lctx.prev_mtp : lctx.prev) = std::make_unique<llama_context::Prev>(s.key);
-    (mtp ? lctx.prev : lctx.prev_mtp).reset();
-    if (!ok || !lctx.update_cache_copies()) {
-        s.valid = false;
-        return false;
-    }
-    s.last_use = ++lctx.graph_slot_tick;
-    {
-        static bool said = false;
-        if (!said) {
-            said = true;
-            LLAMA_LOG_INFO("LLAMA_GRAPH_SLOTS: activated cached graph slot %d (mtp=%d, snap=%d)\n", i, (int) mtp, (int) (s.snap != nullptr));
-        }
-    }
-    return true;
-}
-
-// Slot to build the next graph into: the stale graph of the same batch shape, else a free slot,
-// else a new one (up to LLAMA_GRAPH_SLOTS / LLAMA_GRAPH_SLOTS_MTP), else the least recently used.
-static llama_context::GraphSlot * llama_graph_slot_claim(llama_context & lctx, bool mtp, const llama_batch & u_batch, int & idx) {
-    auto & slots = llama_graph_slots_of(lctx, mtp);
-    int pick = -1;
-    for (int i = 0; i < (int) slots.size() && pick < 0; ++i) {
-        const auto & s = *slots[i];
-        if (s.valid && s.key.n_tokens == (int) u_batch.n_tokens && s.key.n_outputs == (int) lctx.n_outputs &&
-            s.key.all_seq_id == (int) u_batch.all_seq_id && s.key.mtp_op_type == lctx.cparams.mtp_op_type &&
-            s.key.mtp_step_idx == lctx.mtp_step_idx) {
-            pick = i;
-        }
-    }
-    for (int i = 0; i < (int) slots.size() && pick < 0; ++i) {
-        if (!slots[i]->valid) pick = i;
-    }
-    if (pick < 0 && (int) slots.size() < (mtp ? llama_graph_slots_mtp_env() : llama_graph_slots_env())) {
-        slots.emplace_back(new llama_context::GraphSlot());
-        pick = (int) slots.size() - 1;
-    }
-    if (pick < 0) {
-        pick = 0;
-        for (int i = 1; i < (int) slots.size(); ++i) {
-            if (slots[i]->last_use < slots[pick]->last_use) pick = i;
-        }
-    }
-    auto & s = *slots[pick];
-    s.valid = false;
-    if (s.snap) {
-        ggml_backend_sched_snapshot_free(s.snap);
-        s.snap = nullptr;
-    }
-    if (!s.meta || s.meta_size < lctx.buf_compute_meta.size()) {
-        s.meta_size = lctx.buf_compute_meta.size();
-        s.meta.reset(new uint8_t[s.meta_size]);
-    }
-    int & active = llama_graph_slot_active_of(lctx, mtp);
-    if (active == pick) {
-        active = -1;
-    }
-    idx = pick;
-    return &s;
 }
 
 bool llama_context::update_cache_copies() {
@@ -9486,32 +9203,9 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
-        const bool slot_mtp  = cparams.mtp_op_type != MTP_OP_NONE;
-        const bool slot_ctx  = slot_mtp ? llama_graph_slots_mtp_ctx(lctx, is_dflash_decode)
-                                        : llama_graph_slots_ctx(lctx, is_dflash_decode);
-        const bool slot_mode = slot_ctx && (int32_t) u_batch.n_tokens <= llama_graph_slots_max_tokens();
-        bool reuse_graph = lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash);
-        if (!reuse_graph && slot_mode) {
-            const int hit = llama_graph_slot_find(lctx, slot_mtp, u_batch, seq_fingerprint, state_hash);
-            if (hit >= 0) {
-                reuse_graph = llama_graph_slot_activate(lctx, slot_mtp, hit);
-            }
-        }
-        llama_context::GraphSlot * slot = nullptr;
-        int slot_idx = -1;
-        if (!reuse_graph) {
-            if (slot_ctx) {
-                // what reset_scheduler() does, but the other slots stay valid
-                ggml_backend_sched_reset(lctx.sched);
-                lctx.prev.reset();
-                lctx.prev_mtp.reset();
-                lctx.graph_slot_active     = -1;
-                lctx.graph_slot_active_mtp = -1;
-            } else {
-                lctx.reset_scheduler();
-            }
+        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
+            lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
-            slot = slot_mode ? llama_graph_slot_claim(lctx, slot_mtp, u_batch, slot_idx) : nullptr;
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
             printf("sched_reset(...): %d us\n", int(tim2-tim1));
@@ -9521,13 +9215,7 @@ static int llama_decode_internal(
             tim1 = ggml_time_us();
 #endif
 
-            if (slot) {
-                lctx.graph_meta_override      = slot->meta.get();
-                lctx.graph_meta_override_size = slot->meta_size;
-            }
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
-            lctx.graph_meta_override      = nullptr;
-            lctx.graph_meta_override_size = 0;
             ckpt.conv_offset = -1;
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
@@ -9540,7 +9228,6 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
 #endif
-            const size_t compute_buf_size = slot_ctx ? ggml_backend_sched_get_buffer_size(lctx.sched, ggml_backend_sched_get_backend(lctx.sched, 0)) : 0;
             if (!ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
                 rollback_kv();
@@ -9558,10 +9245,6 @@ static int llama_decode_internal(
             tim2 = ggml_time_us();
             printf("sched_alloc_graph(...): %d us\n", int(tim2-tim1));
 #endif
-            if (slot_ctx && ggml_backend_sched_get_buffer_size(lctx.sched, ggml_backend_sched_get_backend(lctx.sched, 0)) != compute_buf_size) {
-                // ggml-alloc grew (reallocated) the compute buffer: the other cached graphs point into the freed one
-                llama_graph_slots_invalidate_except(lctx, slot_mtp, slot_idx);
-            }
             if (u_batch.embd == nullptr && lctx.cparams.graph_reuse) {
                 auto & kv_self_used = (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) &&
                                       lctx.mtp_target_ctx != nullptr ? lctx.mtp_target_ctx->kv_self : lctx.kv_self;
@@ -9577,23 +9260,11 @@ static int llama_decode_internal(
                 if (lctx.qsa_pooled_stale) {
                     prev.reset();
                 }
-                if (slot && prev) {
-                    // keep this graph: key, input bindings, scheduler splits (NULL snapshot = re-split on activation)
-                    slot->key = *prev;
-                    llama_graph_slot_save(lctx, *slot);
-                    slot->snap     = ggml_backend_sched_snapshot_save(lctx.sched, gf);
-                    slot->valid    = true;
-                    slot->last_use = ++lctx.graph_slot_tick;
-                    llama_graph_slot_active_of(lctx, slot_mtp) = slot_idx;
-                }
             }
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
             ckpt.conv_offset = -1;
-            if (slot_ctx && llama_graph_slot_active_of(lctx, slot_mtp) >= 0) {
-                llama_graph_slots_of(lctx, slot_mtp)[llama_graph_slot_active_of(lctx, slot_mtp)]->last_use = ++lctx.graph_slot_tick;
-            }
         }
 
         if (cparams.mtp_op_type != MTP_OP_NONE) {
@@ -9924,14 +9595,6 @@ static int llama_decode_internal(
             // The graph was built with a position-zero state reset. Reusing it at later
             // positions would reset the recurrent state again, so discard the active slot.
             prev.reset();
-            {
-                const bool mtp_kind = cparams.mtp_op_type != MTP_OP_NONE;   // prev is prev_mtp for MTP ops
-                int & active = llama_graph_slot_active_of(lctx, mtp_kind);
-                if (active >= 0) {
-                    llama_graph_slots_of(lctx, mtp_kind)[active]->valid = false;
-                    active = -1;
-                }
-            }
         }
         if (stop_internal_decode) {
             return -3;
@@ -10548,8 +10211,6 @@ int32_t llama_lora_adapter_set(
     ctx->lora_adapters[adapter] = scale;
     ctx->prev.reset();
     ctx->prev_mtp.reset();
-    ctx->clear_graph_slots();
-    ctx->clear_graph_slots_mtp();
     return 0;
 }
 
@@ -10561,8 +10222,6 @@ int32_t llama_lora_adapter_remove(
         ctx->lora_adapters.erase(pos);
         ctx->prev.reset();
         ctx->prev_mtp.reset();
-        ctx->clear_graph_slots();
-        ctx->clear_graph_slots_mtp();
         return 0;
     }
     return -1;
@@ -10572,8 +10231,6 @@ void llama_lora_adapter_clear(struct llama_context * ctx) {
     ctx->lora_adapters.clear();
     ctx->prev.reset();
     ctx->prev_mtp.reset();
-    ctx->clear_graph_slots();
-    ctx->clear_graph_slots_mtp();
 }
 
 //
@@ -17469,8 +17126,6 @@ bool llama_reload_changed_tensors(struct llama_context * ctx) {
         // Reset cached compute graphs so they are rebuilt with new tensor pointers/sizes
         ctx->prev.reset();
         ctx->prev_mtp.reset();
-        ctx->clear_graph_slots();
-        ctx->clear_graph_slots_mtp();
     }
     return result;
 }

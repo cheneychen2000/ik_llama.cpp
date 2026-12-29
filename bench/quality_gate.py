@@ -46,7 +46,6 @@ def strip_logs(text: str, prompt: str) -> str:
     seg = text[i:j]
     seg = re.sub(r"\[SF1BIT\][^\n]*\n?", "", seg)
     seg = re.sub(r"delta-net replay[^\n]*\n?", "", seg)
-    seg = re.sub(r"LLAMA_GRAPH_SLOTS:[^\n]*\n?", "", seg)
     seg = re.sub(r"generate: n_ctx[^\n]*\n", "", seg)
     # Margin diagnostics can be interleaved on the same stdout line before the marker.
     seg = re.sub(r"\[margin\][^\n]*\n?", "", seg)

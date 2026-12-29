@@ -12,9 +12,6 @@ void llama_numa_free_kv_copies(struct llama_kv_cache & cache);
 #endif
 class llama_moe_cache;
 
-#include "ggml.h"
-#include "ggml-backend.h"
-
 #include <vector>
 #include <map>
 #include <tuple>
@@ -922,22 +919,6 @@ struct llama_context {
     struct Prev;
     std::unique_ptr<Prev> prev;
     std::unique_ptr<Prev> prev_mtp;
-    // LLAMA_GRAPH_SLOTS=N (2..16, unset = off): besides `prev`, keep up to N built main-model decode graphs,
-    // each in its own metadata buffer with its input bindings and scheduler splits; all share the one
-    // compute buffer. `prev` then always describes graph_slots[graph_slot_active] (or a non-slot graph
-    // when graph_slot_active < 0). Types are defined in llama.cpp.
-    struct GraphSlot;
-    std::vector<std::unique_ptr<GraphSlot>> graph_slots;
-    int      graph_slot_active = -1;
-    uint64_t graph_slot_tick   = 0;
-    // when set, llm_build_context::init() builds into this buffer instead of buf_compute_meta
-    uint8_t * graph_meta_override      = nullptr;
-    size_t    graph_meta_override_size = 0;
-    void clear_graph_slots();   // invalidates every slot (keeps the buffers); no-op when there are none
-    // LLAMA_GRAPH_SLOTS_MTP=N: the same cache for MTP-op decodes (draft / update / warmup), paired with prev_mtp
-    std::vector<std::unique_ptr<GraphSlot>> graph_slots_mtp;
-    int  graph_slot_active_mtp = -1;
-    void clear_graph_slots_mtp();
     int32_t mtp_step_idx = 0;
     int32_t mtp_n_heads = 0;
 

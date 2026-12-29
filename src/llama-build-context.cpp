@@ -119,11 +119,9 @@ void llm_build_context::init() {
     // (the cached tensors live in the previous graph's context)
     lctx.hadamard_memo.clear();
 
-    // LLAMA_GRAPH_SLOTS: a cached decode graph lives in its slot's own metadata buffer
-    const bool meta_override = lctx.graph_meta_override != nullptr && &buf_compute_meta == &lctx.buf_compute_meta;
     struct ggml_init_params params = {
-        /*.mem_size   =*/ meta_override ? lctx.graph_meta_override_size : buf_compute_meta.size(),
-        /*.mem_buffer =*/ meta_override ? (void *) lctx.graph_meta_override : (void *) buf_compute_meta.data(),
+        /*.mem_size   =*/ buf_compute_meta.size(),
+        /*.mem_buffer =*/ buf_compute_meta.data(),
         /*.no_alloc   =*/ true,
     };
 

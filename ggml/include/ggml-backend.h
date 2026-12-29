@@ -222,15 +222,6 @@ extern "C" {
     // Reset all assignments and allocators - must be called before changing the node backends
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
-    // Split state of an allocated graph, to switch the scheduler back to that graph without splitting
-    // and allocating it again. Only for a scheduler with one backend, one copy and splits without inputs;
-    // save returns NULL otherwise. The graph and the compute buffer must stay unchanged while the
-    // snapshot is used: restore only re-installs the splits, it does not touch tensor data pointers.
-    typedef struct ggml_backend_sched_snapshot * ggml_backend_sched_snapshot_t;
-    GGML_API ggml_backend_sched_snapshot_t ggml_backend_sched_snapshot_save(ggml_backend_sched_t sched, const struct ggml_cgraph * graph);
-    GGML_API bool                 ggml_backend_sched_snapshot_restore(ggml_backend_sched_t sched, ggml_backend_sched_snapshot_t snap);
-    GGML_API void                 ggml_backend_sched_snapshot_free(ggml_backend_sched_snapshot_t snap);
-
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
     GGML_API void                 ggml_backend_sched_set_copy_callback(
