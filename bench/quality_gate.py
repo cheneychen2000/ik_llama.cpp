@@ -13,7 +13,6 @@ decode numerical paths) can be distinguished from real corruption.
 Usage:
   python bench/quality_gate.py
   python bench/quality_gate.py --tokens 32 --max-prompts 4 --margin
-  python bench/quality_gate.py --cli build/bin/llama-cli.exe --hot-rows C:/Users/cc/models/py65536.txt
 """
 from __future__ import annotations
 
@@ -34,7 +33,6 @@ PROMPTS = [
 
 DEFAULT_MODEL = r"C:\Users\cc\models\Qwen4-35B-A3B-ik_llama-IQ4_KS.gguf"
 DEFAULT_COMPANION = r"C:\Users\cc\models\Qwen4-35B-A3B-ik_llama-MTP-Q8_0.gguf"
-DEFAULT_HOT = r"C:\Users\cc\models\py65536.txt"
 
 
 def strip_logs(text: str, prompt: str) -> str:
@@ -49,8 +47,6 @@ def strip_logs(text: str, prompt: str) -> str:
     seg = re.sub(r"\[SF1BIT\][^\n]*\n?", "", seg)
     seg = re.sub(r"delta-net replay[^\n]*\n?", "", seg)
     seg = re.sub(r"LLAMA_GRAPH_SLOTS:[^\n]*\n?", "", seg)
-    seg = re.sub(r"draft head(?: dynamic)?:[^\n]*\n?", "", seg)
-    seg = re.sub(r"llm_draft_dyn_get:[^\n]*\n?", "", seg)
     seg = re.sub(r"generate: n_ctx[^\n]*\n", "", seg)
     # Margin diagnostics can be interleaved on the same stdout line before the marker.
     seg = re.sub(r"\[margin\][^\n]*\n?", "", seg)
@@ -91,7 +87,6 @@ def main() -> int:
     ap.add_argument("--cli", default=str(Path(__file__).resolve().parent.parent / "build" / "bin" / "llama-cli.exe"))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--companion", default=DEFAULT_COMPANION)
-    ap.add_argument("--hot-rows", default=DEFAULT_HOT)
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--max-prompts", type=int, default=len(PROMPTS))
     ap.add_argument("--temp", type=float, default=0.0)
@@ -109,9 +104,6 @@ def main() -> int:
     base_env = dict(os.environ)
     base_env["LLAMA_DN_REPLAY"] = "1"
     base_env.pop("LLAMA_MODCHIP_SF1BIT", None)
-    base_env.pop("LLAMA_DRAFT_HEAD_ROWS", None)
-    base_env.pop("LLAMA_DRAFT_HEAD_DYNAMIC", None)
-    base_env.pop("LLAMA_DRAFT_HEAD_MAX", None)
     if args.margin:
         base_env["LLAMA_LOG_SAMPLE_MARGIN"] = "1"
     else:
@@ -128,20 +120,6 @@ def main() -> int:
     if args.temp > 0:
         common += ["--min-p", "0.05", "--top-k", "20"]
 
-    hot_ok = bool(args.hot_rows) and Path(args.hot_rows).exists()
-    configs = {
-        "ref_nospec_exact": [],
-        "mtp_n5_exact_target": ["-md", args.companion, "--spec-type", "mtp:n_max=5,p_min=0.0"],
-        "mtp_n3_exact_target": ["-md", args.companion, "--spec-type", "mtp:n_max=3,p_min=0.0"],
-    }
-    if hot_ok:
-        hot_env = dict(base_env)
-        hot_env["LLAMA_DRAFT_HEAD_ROWS"] = args.hot_rows
-        hot_env["LLAMA_DRAFT_HEAD_DYNAMIC"] = "1"
-        hot_env["LLAMA_DRAFT_HEAD_MAX"] = "73728"
-        configs["mtp_n5_hotq2k_exact_target"] = ["-md", args.companion, "--spec-type", "mtp:n_max=5,p_min=0.0", "-mtprot", "q2_K"]
-    else:
-        hot_env = None
 
     prompts = PROMPTS[: args.max_prompts]
     print(f"cli={cli}\ntokens={args.tokens} temp={args.temp} seed={args.seed} margin={args.margin}")
@@ -151,7 +129,7 @@ def main() -> int:
         texts = {}
         outs = {}
         for name, extra in configs.items():
-            env = hot_env if name.startswith("mtp_n5_hot") and hot_env is not None else base_env
+            env = base_env
             rc, out = run_cli(cli, common + ["-p", prompt, "-n", str(args.tokens)] + extra, env, args.timeout)
             txt = strip_logs(out, prompt)
             texts[name] = txt

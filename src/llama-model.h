@@ -690,16 +690,6 @@ struct llama_model {
 
     std::unique_ptr<ggml_tensor> output_mtp_ptr;
 
-    // qwen4exp MTP draft-only hot-row head (LLAMA_DRAFT_HEAD_ROWS): {n_embd, K} subset of
-    // output.weight, rows draft_head_ids[k] (sorted ascending). Used only by the qwen4exp MTP
-    // branch; its K logits per row are scattered back to n_vocab (rest = -inf) at extraction.
-    struct ggml_tensor * output_draft = nullptr;
-    std::unique_ptr<ggml_tensor> output_draft_ptr;
-    std::vector<int32_t> draft_head_ids;
-    // LLAMA_DRAFT_HEAD_DYNAMIC=1: per-context appendable copy of the hot-row matrix.
-    bool    draft_head_dynamic = false;
-    int64_t draft_head_max     = 0;
-
     // Device-local DFlash IO copies for cross-buffer sharing.
     std::unique_ptr<ggml_tensor> dflash_tok_embd_ptr;
     std::unique_ptr<ggml_tensor> dflash_output_ptr;

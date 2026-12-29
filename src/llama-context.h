@@ -22,32 +22,6 @@ class llama_moe_cache;
 #include <bit>
 #include <memory>
 
-// LLAMA_DRAFT_HEAD_DYNAMIC: per-context (per MTP slot) copy of the qwen4exp draft hot-row matrix
-// with spare capacity. Rows [0, n_base) are the permanent static base (same bytes as
-// model.output_draft); rows [n_base, n_real) are token ids seen in the request (prompt + accepted),
-// appended as independent quantized rows. Rows [n_real, k_graph) are padding copies of row 0
-// (ids[j] = ids[0]) so that the graph shape (hdr.ne[1] = k_graph) changes only every 256 rows.
-struct llama_draft_dyn {
-    ggml_tensor           hdr;                  // matmul weight header handed to the graph builder
-    ggml_backend_buffer_t buf       = nullptr;
-    size_t                row_size  = 0;
-    int64_t               n_base    = 0;
-    int64_t               n_real    = 0;
-    int64_t               cap       = 0;        // max real rows (LLAMA_DRAFT_HEAD_MAX)
-    int64_t               cap_alloc = 0;        // allocated rows (cap rounded up to 256)
-    int64_t               k_graph   = 0;
-    std::vector<int32_t>  ids;                  // size k_graph, row -> vocab id
-    std::vector<int32_t>  row_of;               // vocab id -> row or -1 (real rows only)
-    // per-request statistics (log lines)
-    int64_t               n_req          = 0;
-    int64_t               req_added      = 0;
-    int64_t               req_added_prompt = 0;
-    double                req_append_ms  = 0.0;
-    bool                  req_prompt_phase = true;
-    bool                  log_pending    = false;
-    bool                  cap_hit        = false;
-};
-
 struct llama_swa_window_view {
     int64_t w_view  = 0;
     int64_t win_off = 0;
@@ -967,7 +941,6 @@ struct llama_context {
     std::vector<std::unique_ptr<GraphSlot>> graph_slots_mtp;
     int  graph_slot_active_mtp = -1;
     void clear_graph_slots_mtp();
-    llama_draft_dyn * draft_dyn = nullptr; // owned; created lazily by llama_draft_head_dynamic_reset/add
     int32_t mtp_step_idx = 0;
     int32_t mtp_n_heads = 0;
 

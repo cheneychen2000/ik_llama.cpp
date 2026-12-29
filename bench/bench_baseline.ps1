@@ -93,8 +93,6 @@ Run-Bench "sf1bit_cpu_affinity"   @("--cpu-affinity")               @{ "LLAMA_MO
 Run-Mtp   "mtp_base"              @()                                  @{}
 Run-Mtp   "mtp_sf1bit"            @("--sf1bit-lmhead", "both")         @{}
 Run-Mtp   "mtp_dple_rtr_sf1bit"   @("-dple", "-rtr", "--sf1bit-lmhead", "both") @{}
-Run-Mtp   "mtp_trim"             @("--mtp-vocab-trim", "98304") @{}
-Run-Mtp   "mtp_sf1bit_tgt_trim"  @("--sf1bit-lmhead", "0:256", "--mtp-vocab-trim", "98304") @{}
 
 if ($rows.Count -gt 1) {
     $rows | Set-Content -Path $csvPath -Encoding ASCII

@@ -3567,10 +3567,6 @@ std::vector<llama_token> mtp_speculative_gen_draft(
 
     common_sampler_reset(smpl);
 
-    // LLAMA_DRAFT_HEAD_DYNAMIC (no-op without it): last sampled token + once-per-request log line
-    llama_draft_head_dynamic_add(ctx, &id_last, 1);
-    llama_draft_head_dynamic_report(ctx);
-
     if (llama_model_is_openpangu(llama_get_model(ctx)) &&
         llama_kv_cache_seq_pos_max(ctx, seq_id) >= n_past) {
         // Position-addressed cache: drafting restarts at n_past, so any rows at or beyond
@@ -3684,14 +3680,6 @@ int32_t mtp_update_kv_cache(struct llama_context * ctx, const llama_batch& batch
     if (llama_kv_cache_seq_pos_max(ctx, seq_id) >= start_pos) {
         llama_kv_cache_seq_rm(ctx, seq_id, start_pos, -1);
     }
-
-    // LLAMA_DRAFT_HEAD_DYNAMIC (no-op without it): a warmup batch starting at position 0 is a new
-    // request on this MTP context -> drop the previous request's rows; then add every token id fed
-    // to the MTP context (prompt tokens during warmup, accepted/sampled tokens afterwards).
-    if (is_prompt_warmup && start_pos == 0) {
-        llama_draft_head_dynamic_reset(ctx);
-    }
-    llama_draft_head_dynamic_add(ctx, batch.token, batch.n_tokens);
 
     LOG_DBG("[MTP-UPDATE|%s] Updating %d tokens for seq_id %d from pos %d...\n",
             is_prompt_warmup ? "PROMPT_WARMUP" : "GEN_ACCEPTED", batch.n_tokens, seq_id, (int)start_pos);

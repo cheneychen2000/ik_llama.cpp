@@ -4,9 +4,6 @@
 #include "../llama-delta-net.h"
 #include "../llama-spec-features-dflash.h"
 
-#include <algorithm>
-#include <cmath>
-#include <cstdlib>
 #include <optional>
 
 static ggml_tensor * qwen4exp_grouped_rms(
@@ -820,43 +817,9 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up,
                 nullptr, nullptr, n_embd, -1, cb);
 
-        // draft-only hot-row head (LLAMA_DRAFT_HEAD_ROWS): K logits per row, scattered back
-        // to n_vocab (rest -inf) at logits extraction in llama_decode_internal
-        // LLAMA_DRAFT_HEAD_DYNAMIC: this context's appendable copy (header sized to k_graph rows)
-        ggml_tensor * draft_head = model.output_draft;
-        if (draft_head && lctx.draft_dyn) draft_head = &lctx.draft_dyn->hdr;
-        auto mtp_output = draft_head       ? draft_head       :
-                          model.output_mtp ? model.output_mtp : model.output;
-        // Optional MTP draft-vocabulary trim (--mtp-vocab-trim N): only score the first N rows
-        // of the draft LM head and fill the remaining logits with -INFINITY. Useful when the
-        // SF1Bit 1-bit sign-screen path is not enabled for the draft head.
-        int64_t trim_v = 0;
-        if (const char * env_trim = std::getenv("LLAMA_MODCHIP_MTP_VOCAB_TRIM"); env_trim && env_trim[0]) {
-            trim_v = std::atoll(env_trim);
-        }
-        const int64_t n_vocab_full = (int64_t) lctx.model.vocab.n_tokens();
-        const bool can_trim = draft_head == nullptr && trim_v > 0 && trim_v < n_vocab_full &&
-            mtp_output != nullptr && mtp_output->view_src == nullptr && mtp_output->extra == nullptr &&
-            ggml_is_contiguous(mtp_output) && mtp_output->ne[1] >= trim_v &&
-            mtp_output->ne[1] == n_vocab_full && lctx.lora_adapters.empty();
-        if (can_trim) {
-            trim_v = std::min(((trim_v + 63) / 64) * 64, n_vocab_full);
-            if (trim_v < n_vocab_full) {
-                ggml_tensor * head_view = ggml_view_2d(ctx0, mtp_output, mtp_output->ne[0], trim_v, mtp_output->nb[1], 0);
-                cur = llm_build_lora_mm(lctx, ctx0, head_view, cur);
-                cb(cur, "result_output_trimmed", -1);
-                ggml_tensor * tail = ggml_fill(ctx0,
-                        ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_full - trim_v, cur->ne[1]), -INFINITY);
-                cur = ggml_concat(ctx0, cur, tail, 0);
-                cb(cur, "result_output", -1);
-            } else {
-                cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);
-                cb(cur, "result_output", -1);
-            }
-        } else {
-            cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);
-            cb(cur, "result_output", -1);
-        }
+        auto mtp_output = model.output_mtp ? model.output_mtp : model.output;
+        cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);
+        cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
         return gf;
     }
