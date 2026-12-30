@@ -581,6 +581,77 @@ static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpu
     return result;
 }
 
+#elif defined(_WIN32)
+std::vector<int32_t> cpu_get_math_cpus()       { return {}; }
+std::vector<int32_t> cpu_get_efficiency_cpus() { return {}; }
+
+// One logical CPU per physical core, intersected with the process affinity mask.
+static std::vector<int32_t> win_cpu_detect_primaries() {
+    std::vector<int32_t> primaries;
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0) {
+        proc_mask = sys_mask != 0 ? sys_mask : ~(DWORD_PTR)0;
+    }
+    DWORD len = 0;
+    GetLogicalProcessorInformation(nullptr, &len);
+    if (len == 0) {
+        return primaries;
+    }
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> buf(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
+    if (!GetLogicalProcessorInformation(buf.data(), &len)) {
+        return primaries;
+    }
+    const size_t n = len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+    for (size_t i = 0; i < n; ++i) {
+        const auto & e = buf[i];
+        if (e.Relationship != RelationProcessorCore) {
+            continue;
+        }
+        DWORD_PTR m = e.ProcessorMask & proc_mask;
+        if (m == 0) {
+            continue;
+        }
+        int cpu = 0;
+        while (cpu < 64 && ((m >> cpu) & 1) == 0) {
+            ++cpu;
+        }
+        if (cpu < 64) {
+            primaries.push_back(cpu);
+        }
+    }
+    std::sort(primaries.begin(), primaries.end());
+    return primaries;
+}
+
+static std::vector<int32_t> cpu_affinity_auto_cpus() {
+    static const std::vector<int32_t> cpus = win_cpu_detect_primaries();
+    return cpus;
+}
+
+static std::vector<int32_t> cpu_affinity_auto_cpus_draft() {
+    return cpu_affinity_auto_cpus();
+}
+
+static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpus) {
+    if (cpus.empty()) {
+        return cpus;
+    }
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        return cpus;
+    }
+    std::vector<int32_t> result;
+    for (const int32_t cpu : cpus) {
+        if (cpu >= 0 && cpu < 64 && ((proc_mask >> cpu) & 1)) {
+            result.push_back(cpu);
+        } else {
+            fprintf(stderr, "warning: CPU %d is outside the process affinity, ignored\n", cpu);
+        }
+    }
+    return result;
+}
 #else
 std::vector<int32_t> cpu_get_math_cpus()       { return {}; }
 std::vector<int32_t> cpu_get_efficiency_cpus() { return {}; }
@@ -2517,6 +2588,15 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.defer_ple = true;
         return true;
     }
+    if (arg == "--sf1bit-lmhead") {
+        CHECK_ARG
+#ifdef _WIN32
+        _putenv_s("LLAMA_MODCHIP_SF1BIT", argv[i]);
+#else
+        setenv("LLAMA_MODCHIP_SF1BIT", argv[i], 1);
+#endif
+        return true;
+    }
     if (arg == "--ngram-file" || arg == "--ple-file") {
         CHECK_ARG
         params.ngram_file = argv[i];
@@ -3712,6 +3792,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
         options.push_back({ "*",       "-nmm,   --no-mmap",               "do not memory-map model (slower load but may reduce pageouts if not using mlock)" });
     }
     options.push_back({ "*",           "-rtr,   --run-time-repack",      "repack tensors if interleaved variant is available"});
+    options.push_back({ "*",           "       --sf1bit-lmhead MODE",   "1-bit sign-screen LM head on CPU: off|mtp|both|Km:Kt (default: off)"});
     options.push_back({ "*",           "-cmoe,  --cpu-moe",              "keep all MoE weights in CPU memory"});
     options.push_back({ "*",           "-ncmoe, --n-cpu-moe N",          "keep MoE weights of the first N layers in CPU memory"});
     options.push_back({ "*",           "       --moe-cache-mib N",       "Total GPU cache budget in MiB for CPU-resident MoE experts, split across GPUs (default: 0, disabled)"});

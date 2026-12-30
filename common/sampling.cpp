@@ -639,6 +639,27 @@ static llama_token_data_array llama_sampling_prepare_impl(
                   std::vector<float> * original_logits,
                   bool for_sampling);
 
+// LLAMA_LOG_SAMPLE_MARGIN=1: diagnostic log of the raw top-2 logits at every sample call
+static void llama_debug_margin(const struct llama_context * ctx, int idx, llama_token pick, const char * tag) {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_LOG_SAMPLE_MARGIN");
+        return e && *e == '1';
+    }();
+    if (!on) return;
+    const int n_vocab = llama_n_vocab(llama_get_model(ctx));
+    const float * logits = llama_get_logits_ith(const_cast<struct llama_context *>(ctx), idx);
+    if (!logits) return;
+    int i1 = 0, i2 = -1;
+    float v1 = logits[0], v2 = -INFINITY;
+    for (int i = 1; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v > v1) { v2 = v1; i2 = i1; v1 = v; i1 = i; }
+        else if (v > v2) { v2 = v; i2 = i; }
+    }
+    fprintf(stderr, "[margin] %s idx=%d pick=%d top1=%d %.6f top2=%d %.6f margin=%.6f\n",
+            tag, idx, (int) pick, i1, (double) v1, i2, (double) v2, (double) (v1 - v2));
+}
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -655,6 +676,7 @@ static llama_token llama_sampling_sample_impl(
             logits[it->first] += it->second;
         }
         const llama_token id = llama_sample_token_greedy_logits(ctx_main, logits, llama_n_vocab(llama_get_model(ctx_main)));
+        llama_debug_margin(ctx_main, idx, id, "greedy");
 
         // leave the pick as the only candidate, not the candidates of an earlier call
         ctx_sampling->cur.assign(1, llama_token_data{id, logits[id], 0.0f});
@@ -716,6 +738,7 @@ static llama_token llama_sampling_sample_impl(
     }
 
     ctx_sampling->n_valid = temp == 0.0f ? 0 : cur_p.size;
+    llama_debug_margin(ctx_main, idx, id, temp == 0.0f ? "greedy_probs" : "sample");
 
     if (grammar_first || !grammar_should_apply(ctx_sampling)) {
         return id;

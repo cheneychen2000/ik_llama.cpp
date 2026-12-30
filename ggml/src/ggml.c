@@ -5267,6 +5267,10 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
 #endif
 }
 
+#if !defined(GGML_SF1BIT_DISABLE)
+#include "sf1bit_lmhead.h"
+#endif
+
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
 inline static void ggml_critical_section_end(void) {
@@ -19652,6 +19656,10 @@ static bool ggml_nt_aec_fold(const struct ggml_cgraph * cgraph, int node_n, cons
 
 #endif
 
+#if !defined(GGML_SF1BIT_DISABLE)
+static bool ggml_sf1bit_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+#endif
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -19695,6 +19703,12 @@ static int ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#if !defined(GGML_SF1BIT_DISABLE)
+    if (ggml_sf1bit_try_mul_mat(params, dst)) {
+        return node_n;
+    }
+#endif
 
 #if GGML_USE_IQK_MULMAT
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
@@ -31976,8 +31990,37 @@ static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
     pin_cpu(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
     return true;
 }
+#elif defined(_WIN32)
+static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
+
+static bool pin_cpu(int cpu) {
+    if (cpu < 0 || cpu >= 64) {
+        return false;
+    }
+    const DWORD_PTR mask = ((DWORD_PTR)1) << cpu;
+    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+}
+
+// An explicit CPU list takes precedence over NUMA placement.
+static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
+    if (cplan == NULL || cplan->cpu_affinity == NULL || cplan->n_cpu_affinity <= 0) {
+        return false;
+    }
+
+    if (thread_n == 0 && cplan->n_threads > cplan->n_cpu_affinity) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "warning: n_threads (%d) exceeds the %d CPUs in the affinity list, threads are stacked\n",
+                    cplan->n_threads, cplan->n_cpu_affinity);
+        }
+    }
+
+    pin_cpu(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
+    return true;
+}
 #else
-// TODO: Windows etc.
+// TODO: other platforms
 // (the linux implementation may also work on BSD, someone should test)
 static void set_numa_thread_affinity(int thread_n, int n_threads) { UNUSED(thread_n); UNUSED(n_threads); }
 static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
@@ -32585,6 +32628,17 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     const bool restore_affinity =
         (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) &&
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
+#elif defined(_WIN32)
+    DWORD_PTR saved_affinity = 0;
+    bool restore_affinity = false;
+    if (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) {
+        DWORD_PTR proc_mask = 0;
+        DWORD_PTR sys_mask  = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+            saved_affinity = SetThreadAffinityMask(GetCurrentThread(), proc_mask);
+            restore_affinity = (saved_affinity != 0);
+        }
+    }
 #endif
 
     struct ggml_compute_state_shared state_shared = {
@@ -32684,6 +32738,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #if defined(__gnu_linux__)
     if (restore_affinity) {
         set_cpu_mask(&saved_affinity);
+    }
+#elif defined(_WIN32)
+    if (restore_affinity) {
+        SetThreadAffinityMask(GetCurrentThread(), saved_affinity);
     }
 #endif
 
