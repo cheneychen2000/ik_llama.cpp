@@ -3,16 +3,14 @@
 
 Runs a fixed prompt suite through llama-cli with a reference configuration
 (no speculative decoding, exact target LM head) and candidate configurations,
-then compares the generated text and (optionally) the top-2 logits margins.
+then compares the generated text.
 
 The gate treats token-for-token equality as a hard pass for temp=0 tests; when
-text differs it prints the first divergence and, with --margin, the top-2
-logits at that position so near-tie flips (batched verify vs single-token
-decode numerical paths) can be distinguished from real corruption.
+text differs it prints the first divergence and the differing outputs.
 
 Usage:
   python bench/quality_gate.py
-  python bench/quality_gate.py --tokens 32 --max-prompts 4 --margin
+  python bench/quality_gate.py --tokens 32 --max-prompts 4
 """
 from __future__ import annotations
 
@@ -47,33 +45,11 @@ def strip_logs(text: str, prompt: str) -> str:
     seg = re.sub(r"\[SF1BIT\][^\n]*\n?", "", seg)
     seg = re.sub(r"delta-net replay[^\n]*\n?", "", seg)
     seg = re.sub(r"generate: n_ctx[^\n]*\n", "", seg)
-    # Margin diagnostics can be interleaved on the same stdout line before the marker.
-    seg = re.sub(r"\[margin\][^\n]*\n?", "", seg)
     # Remove prompt echo at the start (llama-cli prints the prompt verbatim).
     idx = seg.find(prompt)
     if idx >= 0:
         seg = seg[idx + len(prompt):]
     return seg.strip()
-
-
-def parse_margins(text: str):
-    out = []
-    pat = re.compile(
-        r"\[margin\]\s+(\w+)\s+idx=(-?\d+)\s+pick=(\d+)\s+top1=(\d+)\s+([-0-9.]+)\s+"
-        r"top2=(-?\d+)\s+([-0-9.inf]+)\s+margin=([-0-9.inf]+)"
-    )
-    for m in pat.finditer(text):
-        out.append({
-            "tag": m.group(1),
-            "idx": int(m.group(2)),
-            "pick": int(m.group(3)),
-            "top1": int(m.group(4)),
-            "v1": float(m.group(5)),
-            "top2": int(m.group(6)),
-            "v2": float(m.group(7)),
-            "margin": float(m.group(8)),
-        })
-    return out
 
 
 def run_cli(cli: str, args: list[str], env: dict[str, str], timeout: int):
@@ -91,7 +67,6 @@ def main() -> int:
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--threads", type=int, default=16)
-    ap.add_argument("--margin", action="store_true", help="enable LLAMA_LOG_SAMPLE_MARGIN and print top-2 logits at first diff")
     ap.add_argument("--timeout", type=int, default=600)
     args = ap.parse_args()
 
@@ -103,10 +78,6 @@ def main() -> int:
     base_env = dict(os.environ)
     base_env["LLAMA_DN_REPLAY"] = "1"
     base_env.pop("LLAMA_MODCHIP_SF1BIT", None)
-    if args.margin:
-        base_env["LLAMA_LOG_SAMPLE_MARGIN"] = "1"
-    else:
-        base_env.pop("LLAMA_LOG_SAMPLE_MARGIN", None)
 
     common = [
         "-m", args.model,
@@ -121,7 +92,7 @@ def main() -> int:
 
 
     prompts = PROMPTS[: args.max_prompts]
-    print(f"cli={cli}\ntokens={args.tokens} temp={args.temp} seed={args.seed} margin={args.margin}")
+    print(f"cli={cli}\ntokens={args.tokens} temp={args.temp} seed={args.seed}")
     failures = 0
     for pi, prompt in enumerate(prompts):
         print(f"\n=== prompt {pi}: {prompt[:70]}...")
@@ -147,14 +118,6 @@ def main() -> int:
             print(f"  DIFF {name}: first diff at {k}")
             print(f"    ref : {ref[max(0,k-50):k+100]!r}")
             print(f"    cand: {txt[max(0,k-50):k+100]!r}")
-            if args.margin:
-                ma = parse_margins(outs["ref_nospec_exact"])
-                mb = parse_margins(outs[name])
-                for i in range(min(len(ma), len(mb))):
-                    if ma[i]["pick"] != mb[i]["pick"] or ma[i]["top1"] != mb[i]["top1"]:
-                        print(f"    margin sample#{i} ref ={ma[i]}")
-                        print(f"    margin sample#{i} cand={mb[i]}")
-                        break
     print(f"\nRESULT: {'PASS' if failures == 0 else str(failures) + ' diff(s)'}")
     return 0 if failures == 0 else 1
 
